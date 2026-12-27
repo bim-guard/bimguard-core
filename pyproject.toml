@@ -1,0 +1,47 @@
+[project]
+name = "bimguard-core"
+version = "0.1.0"
+description = "Framework-agnostic OpenBIM compliance engines (ARCH-EGRESS-001, ARCH-SPATIAL-001, CODE-SHACL, GRAPH-TOPOLOGY-001), IFC readers, and building-code NLP annotation primitives."
+readme = "README.md"
+license = "Apache-2.0"
+authors = [
+    { name = "Osama Ata" },
+    { name = "Malak Yaseen" },
+]
+requires-python = ">=3.11"
+dependencies = [
+    "defusedxml>=0.7.1",
+    "doclang>=0.7.3",
+    "ifcopenshell>=0.9.0",
+    "networkx>=3.3",
+    "pydantic>=2.7",
+    "pyshacl>=0.26",
+    "rdflib>=7.0",
+    "scipy>=1.11",
+]
+
+[project.optional-dependencies]
+dev = [
+    "build>=1.2",
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+
+[project.urls]
+Homepage = "https://bim-guard.xyz"
+Repository = "https://github.com/bim-guard/bimguard-core"
+Platform = "https://github.com/bim-guard/bim-guard"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bimguard_core"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E9", "F"]

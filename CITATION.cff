@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use bimguard-core in your research or software, please cite it as below."
+title: "bimguard-core: OpenBIM Compliance Engines, IFC Readers, and Building-Code NLP Primitives"
+authors:
+  - family-names: Ata
+    given-names: Osama
+    orcid: "https://orcid.org/0009-0006-2951-5712"
+  - family-names: Yaseen
+    given-names: Malak
+version: "0.1.0"
+date-released: 2026-12-28
+repository-code: "https://github.com/bim-guard/bimguard-core"
+url: "https://bim-guard.xyz"
+license: Apache-2.0
+type: software
+keywords:
+  - openbim
+  - ifc
+  - compliance-checking
+  - shacl
+  - nlp
+  - buildingsmart
