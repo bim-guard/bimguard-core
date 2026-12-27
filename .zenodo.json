@@ -1,0 +1,37 @@
+{
+  "title": "bimguard-core: Deterministic OpenBIM Compliance Engines, IFC Reader, and Deontic NLP Primitives",
+  "upload_type": "software",
+  "license": "Apache-2.0",
+  "creators": [
+    {
+      "name": "Ata, Osama",
+      "affiliation": "BIM-Guard",
+      "orcid": "0009-0006-2951-5712"
+    },
+    {
+      "name": "Yaseen, Malak",
+      "affiliation": "BIM-Guard"
+    }
+  ],
+  "keywords": [
+    "OpenBIM",
+    "IFC",
+    "IfcOpenShell",
+    "SHACL",
+    "Building Code Compliance",
+    "AEC",
+    "Deontic NLP"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/bim-guard/bimguard-core",
+      "relation": "isSupplementTo",
+      "scheme": "url"
+    },
+    {
+      "identifier": "https://github.com/bim-guard/bim-guard",
+      "relation": "isPartOf",
+      "scheme": "url"
+    }
+  ]
+}
