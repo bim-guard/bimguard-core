@@ -42,6 +42,41 @@ class RuleEvaluationResult(BaseModel):
             return self.__dict__[item]
         raise KeyError(item)
 
+    def get(self, item: str, default: Any = None) -> Any:
+        """Allow dictionary-style .get() access for backward compatibility."""
+        if hasattr(self, item):
+            return getattr(self, item)
+        return self.__dict__.get(item, default)
+
+    def __contains__(self, item: object) -> bool:
+        """Support 'in' operator for backward compatibility."""
+        return isinstance(item, str) and (hasattr(self, item) or item in self.__dict__)
+
+    def keys(self):
+        """Return dictionary keys for dictionary-style unpacking and inspection."""
+        base_keys = {
+            "rule_type",
+            "band",
+            "score",
+            "details",
+            "status",
+            "element_id",
+            "mitigation",
+            "action",
+            "raw_result",
+        }
+        return base_keys.union(self.__dict__.keys())
+
+    def __eq__(self, other: object) -> bool:
+        """Support equality check against dictionaries for backward compatibility."""
+        if isinstance(other, dict):
+            return all(self.get(k) == v for k, v in other.items())
+        return super().__eq__(other)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize result to a standard dictionary."""
+        return self.model_dump()
+
 
 @dataclass(frozen=True)
 class RuleEvaluationContext:
