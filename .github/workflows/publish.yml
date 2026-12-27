@@ -1,9 +1,10 @@
 name: Publish to PyPI
 
 on:
-  push:
-    tags:
-      - "v*"
+  # Automatic tag-triggered publishing is paused until further notice.
+  # push:
+  #   tags:
+  #     - "v*"
   workflow_dispatch:
 
 permissions:
