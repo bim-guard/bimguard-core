@@ -1,6 +1,4 @@
-"""
-BIMGUARD AI — IFC Geometry Extraction
-modules/ifc_geometry.py
+"""Measure IFC elements in millimetres from their tessellated geometry.
 
 Responsibility:
 
@@ -15,30 +13,15 @@ Native engine:
      available (v0.8+).  shapely (already a transitive dep) handles 2-D
      polygon analysis for corridor / room minimum-width computation.
 
-Usage:
-  extractor = IFCGeometryExtractor(ifc_model)
-  bbox  = extractor.get_bounding_box(element)
-  value = extractor.get_geometry_value(element, "SillHeight", floor_z_mm=0.0)
-  w_mm  = extractor.get_corridor_width_mm(element)   # room/corridor narrow dim
-  vol   = extractor.get_volume_m3(element)
 """
 
 import logging
 import math
 
-logger = logging.getLogger("bimguard.geometry")
-
-try:
-    import ifcopenshell
-    import ifcopenshell.geom
-    import ifcopenshell.util.element
-    import ifcopenshell.util.placement
-    import ifcopenshell.util.shape as _ifcos_shape
-
-    IFCOS_AVAILABLE = True
-except ImportError:
-    IFCOS_AVAILABLE = False
-    logger.warning("ifcopenshell not available — geometry extraction will use estimation only")
+import ifcopenshell.geom
+import ifcopenshell.util.element
+import ifcopenshell.util.placement
+import ifcopenshell.util.shape as _ifcos_shape
 
 try:
     import numpy as np
@@ -53,13 +36,10 @@ try:
 except ImportError:
     _SHAPELY_AVAILABLE = False
 
-try:
-    from scipy.spatial import cKDTree
+log = logging.getLogger(__name__)
 
-    _SCIPY_AVAILABLE = True
-except ImportError:
-    _SCIPY_AVAILABLE = False
-    logger.warning("scipy not available — element proximity checks return Undetermined")
+#: The IfcOpenShell mesher returns metres for any model that declares a length unit.
+_MESH_TO_MM = 1000.0
 
 
 # ---------------------------------------------------------------------------
@@ -116,96 +96,6 @@ _GEOMETRY_PROPERTY_MAP: dict[str, str] = {
 }
 
 
-# ---------------------------------------------------------------------------
-# Point-to-triangle distance (narrow phase for calculate_shortest_distance)
-# ---------------------------------------------------------------------------
-
-
-def _point_to_triangle_distance(p, a, b, c):
-    """Return the orthogonal distance from point *p* to each triangle (a, b, c).
-
-    Vectorised over a batch of triangles: *p* is a single (3,) point while
-    *a*, *b* and *c* are (M, 3) arrays of the triangles' corners. Returns an
-    (M,) array of distances in the same units as the inputs.
-
-    This is Ericson's closest-point-on-triangle (Real-Time Collision
-    Detection, 5.1.5) evaluated in barycentric coordinates, with every region
-    test written as a mask so the whole batch resolves in one pass. The seven
-    Voronoi regions of a triangle -- its three corners, its three edges and
-    its interior -- are each handled explicitly, so a point whose projection
-    falls outside the triangle gets the distance to the nearest edge or
-    corner rather than to the unbounded plane.
-
-    Degenerate triangles (zero area, or a repeated corner) would divide by
-    zero; their denominators are clamped and the corresponding results fall
-    back to a corner distance, which is correct for a collapsed triangle.
-
-    Args:
-        p: The query point, shape (3,).
-        a: First corner of each triangle, shape (M, 3).
-        b: Second corner of each triangle, shape (M, 3).
-        c: Third corner of each triangle, shape (M, 3).
-
-    Returns:
-        (M,) array of point-to-triangle distances.
-    """
-    p = np.asarray(p, dtype=float).reshape(3)
-    a = np.atleast_2d(np.asarray(a, dtype=float))
-    b = np.atleast_2d(np.asarray(b, dtype=float))
-    c = np.atleast_2d(np.asarray(c, dtype=float))
-
-    ab = b - a
-    ac = c - a
-    ap = p - a
-
-    d1 = np.einsum("ij,ij->i", ab, ap)
-    d2 = np.einsum("ij,ij->i", ac, ap)
-
-    bp = p - b
-    d3 = np.einsum("ij,ij->i", ab, bp)
-    d4 = np.einsum("ij,ij->i", ac, bp)
-
-    cp = p - c
-    d5 = np.einsum("ij,ij->i", ab, cp)
-    d6 = np.einsum("ij,ij->i", ac, cp)
-
-    va = d3 * d6 - d5 * d4
-    vb = d5 * d2 - d1 * d6
-    vc = d1 * d4 - d3 * d2
-
-    def _safe(denominator):
-        """Avoid 0/0 on degenerate triangles; masked-out lanes are discarded."""
-        return np.where(np.abs(denominator) < 1e-20, 1.0, denominator)
-
-    # Interior (the general case) -- barycentric weights from the sub-areas.
-    denom = _safe(va + vb + vc)
-    v = vb / denom
-    w = vc / denom
-    closest = a + ab * v[:, None] + ac * w[:, None]
-
-    # Edge BC.
-    on_bc = (va <= 0.0) & ((d4 - d3) >= 0.0) & ((d5 - d6) >= 0.0)
-    w_bc = (d4 - d3) / _safe((d4 - d3) + (d5 - d6))
-    closest = np.where(on_bc[:, None], b + (c - b) * w_bc[:, None], closest)
-
-    # Edge AC.
-    on_ac = (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0)
-    w_ac = d2 / _safe(d2 - d6)
-    closest = np.where(on_ac[:, None], a + ac * w_ac[:, None], closest)
-
-    # Edge AB.
-    on_ab = (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0)
-    v_ab = d1 / _safe(d1 - d3)
-    closest = np.where(on_ab[:, None], a + ab * v_ab[:, None], closest)
-
-    # Corners last, so they win over the edge regions they border.
-    closest = np.where(((d6 >= 0.0) & (d5 <= d6))[:, None], c, closest)
-    closest = np.where(((d3 >= 0.0) & (d4 <= d3))[:, None], b, closest)
-    closest = np.where(((d1 <= 0.0) & (d2 <= 0.0))[:, None], a, closest)
-
-    return np.linalg.norm(closest - p, axis=1)
-
-
 class IFCGeometryExtractor:
     """
     Extracts geometric properties from IFC elements via ifcopenshell.geom tessellation.
@@ -220,96 +110,22 @@ class IFCGeometryExtractor:
 
     def __init__(self, ifc_model=None):
         self.model = ifc_model
+        #: Model length unit to mm, for values read from the file itself.
+        self._unit_scale = 1.0
         self._settings = None
-        # Two distinct scales, because the mesher does NOT emit model units:
-        #
-        #   _unit_scale   model-unit → mm.  For values read straight from the
-        #                 file (storey elevations, Pset lengths).  Module2
-        #                 relies on this meaning when it scales floor_z.
-        #   _mesher_scale mesher-output → mm.  ifcopenshell.geom normalises
-        #                 tessellated coordinates to SI metres whenever the
-        #                 model declares a length unit (convert-back-units is
-        #                 False by default), so this is 1000.0 for a
-        #                 millimetre model -- NOT 1.0.  Treating mesh output
-        #                 as model units made every mm-model bounding box,
-        #                 height, width and centroid 1000x too small.
-        self._unit_scale: float = 1.0
-        self._mesher_scale: float = 1.0
-        # Keyed on the STEP entity instance id, never on id(element): see
-        # _get_shape for why the Python object address is not an identity.
-        self._shape_cache: dict[int, object] = {}  # STEP #id → shape
-        # STEP #id → centroid (mm), filled in bulk by prefetch_centroids.
-        self._centroid_cache: dict[int, tuple[float, float, float]] = {}
-        # Element ids prefetch_centroids has already handed to the iterator.
+        # All caches are keyed by STEP id; see _get_shape.
+        self._shape_cache: dict = {}
+        self._mesh_cache: dict = {}
+        self._centroid_cache: dict = {}
         self._prefetch_attempted: set[int] = set()
-        # Triangle meshes and their KD-trees, keyed the same way and for the
-        # same reason. A pairwise proximity check queries an element once per
-        # candidate partner; rebuilding its tree each time turns an O(n) extraction into O(n^2)
-        # tessellations. The mesh caches the FACES alongside the vertices
-        # because calculate_shortest_distance's narrow phase measures to
-        # triangles, not to the vertex cloud alone.
-        # STEP #id → ((N, 3) mm vertices, (M, 3) triangle indices) or None
-        self._mesh_cache: dict[int, object] = {}
-        self._kdtree_cache: dict[int, object] = {}   # STEP #id → cKDTree
-
-        if IFCOS_AVAILABLE and ifc_model is not None:
-            try:
-                self._settings = ifcopenshell.geom.settings()
-                self._settings.set(self._settings.USE_WORLD_COORDS, True)
-                self._unit_scale = self._detect_length_unit_scale(ifc_model)
-                self._mesher_scale = self._detect_mesher_scale_mm(
-                    ifc_model, self._settings, self._unit_scale
-                )
-            except Exception as exc:
-                logger.warning(f"Could not initialise geometry settings: {exc}")
+        if ifc_model is None:
+            return
+        settings = ifcopenshell.geom.settings()
+        settings.set("use-world-coords", True)
+        self._settings = settings
+        self._unit_scale = self._detect_length_unit_scale(ifc_model)
 
     # ── Unit detection ────────────────────────────────────────────────────────
-
-    @staticmethod
-    def _has_declared_length_unit(ifc_model) -> bool:
-        """Return True if the model's IfcUnitAssignment declares a LENGTHUNIT."""
-        try:
-            for ua in ifc_model.by_type("IfcUnitAssignment"):
-                for unit in (ua.Units or []):
-                    if not hasattr(unit, "UnitType"):
-                        continue
-                    if "LENGTHUNIT" in str(unit.UnitType).upper():
-                        return True
-        except Exception:
-            pass
-        return False
-
-    @classmethod
-    def _detect_mesher_scale_mm(cls, ifc_model, settings=None, unit_scale: float = 1.0) -> float:
-        """Return multiplier that converts mesher output coordinates to mm.
-
-        ifcopenshell.geom applies the model's declared length unit while
-        tessellating and emits SI metres, regardless of whether the file is
-        authored in millimetres, metres, feet or inches.  Two exceptions:
-
-        * ``convert-back-units`` is enabled on *settings* -- the mesher then
-          undoes that normalisation and emits model units.
-        * The model declares no length unit at all -- the mesher has nothing
-          to normalise with and passes raw coordinates through unchanged.
-
-        In both exceptions the output is in model units, so the model-unit →
-        mm factor (*unit_scale*) applies.  Otherwise the factor is a flat
-        metres → mm conversion.
-        """
-        if settings is not None:
-            try:
-                if bool(settings.get("convert-back-units")):
-                    return unit_scale
-            except Exception:
-                # Older ifcopenshell exposes the flag as an attribute constant.
-                try:
-                    if bool(settings.get(settings.CONVERT_BACK_UNITS)):
-                        return unit_scale
-                except Exception:
-                    pass
-        if not cls._has_declared_length_unit(ifc_model):
-            return unit_scale
-        return 1000.0
 
     @staticmethod
     def _detect_length_unit_scale(ifc_model) -> float:
@@ -429,7 +245,7 @@ class IFCGeometryExtractor:
             if iterator.initialize():
                 while True:
                     shape = iterator.get()
-                    verts = _ifcos_shape.get_vertices(shape.geometry) * self._mesher_scale
+                    verts = _ifcos_shape.get_vertices(shape.geometry) * _MESH_TO_MM
                     if len(verts):
                         cx, cy, cz = verts.mean(axis=0)
                         self._centroid_cache[shape.id] = (
@@ -442,10 +258,12 @@ class IFCGeometryExtractor:
                         break
             return cached
         except Exception as exc:
-            logger.debug(f"prefetch_centroids failed, falling back to sequential: {exc}")
+            log.debug(f"prefetch_centroids failed, falling back to sequential: {exc}")
             return 0
 
-    def prefetch_meshes(self, elements, num_threads: int | None = None) -> int:
+    def prefetch_meshes(
+        self, elements, num_threads: int | None = None, min_batch: int = 16
+    ) -> int:
         """Tessellate many elements on multiple threads, caching their meshes.
 
         The mesh counterpart of ``prefetch_centroids``: room linking through a
@@ -458,7 +276,7 @@ class IFCGeometryExtractor:
         does not return fall back to the sequential path on first use.
         Returns the number of meshes cached.
         """
-        if self._settings is None or self.model is None or not (_NP_AVAILABLE and IFCOS_AVAILABLE):
+        if self._settings is None or self.model is None or not _NP_AVAILABLE:
             return 0
         todo = []
         for el in elements:
@@ -466,9 +284,9 @@ class IFCGeometryExtractor:
                 eid = el.id()
             except Exception:
                 continue
-            if eid not in self._mesh_cache and eid not in self._shape_cache:
+            if eid not in self._mesh_cache and (min_batch == 1 or eid not in self._shape_cache):
                 todo.append(el)
-        if len(todo) < 16:
+        if len(todo) < min_batch:
             return 0
         try:
             import os
@@ -483,7 +301,7 @@ class IFCGeometryExtractor:
                     shape = iterator.get()
                     verts = np.array(
                         _ifcos_shape.get_vertices(shape.geometry), dtype=float
-                    ) * self._mesher_scale
+                    ) * _MESH_TO_MM
                     if len(verts):
                         faces = np.array(_ifcos_shape.get_faces(shape.geometry), dtype=np.intp)
                         faces = faces.reshape(-1, 3) if faces.size else None
@@ -497,7 +315,7 @@ class IFCGeometryExtractor:
                         break
             return cached
         except Exception as exc:
-            logger.debug(f"prefetch_meshes failed, falling back to sequential: {exc}")
+            log.debug(f"prefetch_meshes failed, falling back to sequential: {exc}")
             return 0
 
     def _create_shape(self, element):
@@ -505,7 +323,7 @@ class IFCGeometryExtractor:
         try:
             return ifcopenshell.geom.create_shape(self._settings, element)
         except Exception as exc:
-            logger.debug(f"create_shape failed for {element}: {exc}")
+            log.debug(f"create_shape failed for {element}: {exc}")
             return None
 
     # ── BOUNDING BOX ─────────────────────────────────────────────────────────
@@ -532,8 +350,8 @@ class IFCGeometryExtractor:
         if shape is None:
             return None
         try:
-            s = self._mesher_scale
-            if IFCOS_AVAILABLE and _NP_AVAILABLE:
+            s = _MESH_TO_MM
+            if _NP_AVAILABLE:
                 verts = _ifcos_shape.get_vertices(shape.geometry) * s
                 return {
                     "min_x": float(verts[:, 0].min()), "max_x": float(verts[:, 0].max()),
@@ -551,7 +369,7 @@ class IFCGeometryExtractor:
                 "min_z": min(zs), "max_z": max(zs),
             }
         except Exception as exc:
-            logger.debug(f"Bounding box failed for {element}: {exc}")
+            log.debug(f"Bounding box failed for {element}: {exc}")
             return None
 
     # ── DIMENSION MEASUREMENTS ────────────────────────────────────────────────
@@ -562,7 +380,7 @@ class IFCGeometryExtractor:
         if shape is None:
             return None
         try:
-            return round(_ifcos_shape.get_z(shape.geometry) * self._mesher_scale, 1)
+            return round(_ifcos_shape.get_z(shape.geometry) * _MESH_TO_MM, 1)
         except Exception:
             return None
 
@@ -572,7 +390,7 @@ class IFCGeometryExtractor:
         if shape is None:
             return None
         try:
-            return round(_ifcos_shape.get_max_xy(shape.geometry) * self._mesher_scale, 1)
+            return round(_ifcos_shape.get_max_xy(shape.geometry) * _MESH_TO_MM, 1)
         except Exception:
             return None
 
@@ -582,7 +400,7 @@ class IFCGeometryExtractor:
         if shape is None:
             return None
         try:
-            return round(_ifcos_shape.get_bottom_elevation(shape.geometry) * self._mesher_scale, 1)
+            return round(_ifcos_shape.get_bottom_elevation(shape.geometry) * _MESH_TO_MM, 1)
         except Exception:
             return None
 
@@ -592,7 +410,7 @@ class IFCGeometryExtractor:
         if shape is None:
             return None
         try:
-            return round(_ifcos_shape.get_top_elevation(shape.geometry) * self._mesher_scale, 1)
+            return round(_ifcos_shape.get_top_elevation(shape.geometry) * _MESH_TO_MM, 1)
         except Exception:
             return None
 
@@ -619,7 +437,7 @@ class IFCGeometryExtractor:
         if shape is None:
             return None
         try:
-            s = self._mesher_scale
+            s = _MESH_TO_MM
             rise = _ifcos_shape.get_z(shape.geometry) * s
             run  = _ifcos_shape.get_max_xy(shape.geometry) * s
             if run <= 0:
@@ -642,7 +460,7 @@ class IFCGeometryExtractor:
             return None
         try:
             vol_native = _ifcos_shape.get_volume(shape.geometry)
-            vol_mm3 = vol_native * (self._mesher_scale ** 3)
+            vol_mm3 = vol_native * (_MESH_TO_MM ** 3)
             return round(vol_mm3 / 1e9, 6)
         except Exception:
             return None
@@ -657,7 +475,7 @@ class IFCGeometryExtractor:
             return None
         try:
             area_native = _ifcos_shape.get_footprint_area(shape.geometry)
-            area_mm2 = area_native * (self._mesher_scale ** 2)
+            area_mm2 = area_native * (_MESH_TO_MM ** 2)
             return round(area_mm2 / 1e6, 4)
         except Exception:
             return None
@@ -668,7 +486,7 @@ class IFCGeometryExtractor:
         if shape is None:
             return None
         try:
-            return round(_ifcos_shape.get_footprint_perimeter(shape.geometry) * self._mesher_scale, 1)
+            return round(_ifcos_shape.get_footprint_perimeter(shape.geometry) * _MESH_TO_MM, 1)
         except Exception:
             return None
 
@@ -682,7 +500,7 @@ class IFCGeometryExtractor:
             return None
         try:
             area_native = _ifcos_shape.get_outer_surface_area(shape.geometry)
-            area_mm2 = area_native * (self._mesher_scale ** 2)
+            area_mm2 = area_native * (_MESH_TO_MM ** 2)
             return round(area_mm2 / 1e6, 4)
         except Exception:
             return None
@@ -704,7 +522,7 @@ class IFCGeometryExtractor:
         installed as a transitive dependency of ifcopenshell).
         """
         if not _SHAPELY_AVAILABLE:
-            logger.debug("shapely not available — corridor width check skipped")
+            log.debug("shapely not available — corridor width check skipped")
             return None
 
         shape = self._get_shape(element)
@@ -712,7 +530,7 @@ class IFCGeometryExtractor:
             return None
 
         try:
-            s = self._mesher_scale
+            s = _MESH_TO_MM
             if _NP_AVAILABLE:
                 verts = _ifcos_shape.get_vertices(shape.geometry)
                 pts_2d = [(float(v[0] * s), float(v[1] * s)) for v in verts]
@@ -742,7 +560,7 @@ class IFCGeometryExtractor:
             return round(min(side_lengths), 1)
 
         except Exception as exc:
-            logger.debug(f"corridor_width failed for {element}: {exc}")
+            log.debug(f"corridor_width failed for {element}: {exc}")
             return None
 
     # ── CENTROID ──────────────────────────────────────────────────────────────
@@ -754,12 +572,12 @@ class IFCGeometryExtractor:
             return (0.0, 0.0, 0.0)
         try:
             if _NP_AVAILABLE:
-                verts = _ifcos_shape.get_vertices(shape.geometry) * self._mesher_scale
+                verts = _ifcos_shape.get_vertices(shape.geometry) * _MESH_TO_MM
                 cx, cy, cz = verts.mean(axis=0)
                 return (round(float(cx), 4), round(float(cy), 4), round(float(cz), 4))
             # Manual fallback
             raw = shape.geometry.verts
-            s = self._mesher_scale
+            s = _MESH_TO_MM
             n = len(raw) // 3
             if n == 0:
                 return (0.0, 0.0, 0.0)
@@ -791,252 +609,20 @@ class IFCGeometryExtractor:
 
     # ── PROXIMITY / SEPARATION ────────────────────────────────────────────────
 
-    def _get_mesh_mm(self, element):
-        """Return the element's world-coordinate triangle mesh, in millimetres.
-
-        Returns ``(vertices, faces)`` where *vertices* is an (N, 3) float
-        array of mm coordinates and *faces* is an (M, 3) integer array of
-        indices into it — the triangles the narrow phase of
-        calculate_shortest_distance measures against. Both are returned
-        together, and cached together, because a vertex cloud on its own
-        cannot answer "how far is this point from that surface?": a contact
-        landing mid-face carries no vertex anywhere near it.
-
-        Returns ``(None, None)`` when the element has no resolvable
-        tessellation, when numpy is unavailable, or when the mesh is empty.
-        *faces* alone may be None for a mesh whose vertices resolved but whose
-        connectivity did not; callers must then fall back to the vertex cloud.
-        Cached on the STEP entity id for the same identity reason as
-        _get_shape.
-        """
-        if not _NP_AVAILABLE:
-            return None, None
-
-        eid = None
-        try:
-            eid = element.id()
-        except Exception:
-            eid = None
-        if eid is not None and eid in self._mesh_cache:
-            return self._mesh_cache[eid]
-
-        verts = None
-        faces = None
-        shape = self._get_shape(element)
-        if shape is not None:
-            try:
-                if IFCOS_AVAILABLE:
-                    verts = np.asarray(
-                        _ifcos_shape.get_vertices(shape.geometry), dtype=float
-                    ) * self._mesher_scale
-                else:
-                    raw = shape.geometry.verts
-                    verts = (
-                        np.asarray(raw, dtype=float).reshape(-1, 3) * self._mesher_scale
-                    )
-                if verts.size == 0:
-                    verts = None
-            except Exception as exc:
-                logger.debug(f"vertex extraction failed for {element}: {exc}")
-                verts = None
-
-            if verts is not None:
-                try:
-                    if IFCOS_AVAILABLE:
-                        faces = np.asarray(
-                            _ifcos_shape.get_faces(shape.geometry), dtype=np.intp
-                        )
-                    else:
-                        faces = np.asarray(
-                            shape.geometry.faces, dtype=np.intp
-                        ).reshape(-1, 3)
-                    if faces.size == 0:
-                        faces = None
-                    else:
-                        faces = faces.reshape(-1, 3)
-                except Exception as exc:
-                    logger.debug(f"face extraction failed for {element}: {exc}")
-                    faces = None
-
-        mesh = (verts, faces)
-        if eid is not None:
-            self._mesh_cache[eid] = mesh
-        return mesh
-
-    def _get_vertices_mm(self, element):
-        """Return just the (N, 3) mm vertex cloud from _get_mesh_mm, or None."""
-        return self._get_mesh_mm(element)[0]
-
-    def _get_kdtree(self, element):
-        """Return a cKDTree over the element's world vertices, or None."""
-        if not _SCIPY_AVAILABLE:
-            return None
-
-        eid = None
-        try:
-            eid = element.id()
-        except Exception:
-            eid = None
-        if eid is not None and eid in self._kdtree_cache:
-            return self._kdtree_cache[eid]
-
-        verts = self._get_vertices_mm(element)
-        tree = None
-        if verts is not None:
-            try:
-                tree = cKDTree(verts)
-            except Exception as exc:
-                logger.debug(f"cKDTree build failed for {element}: {exc}")
-                tree = None
-
-        if eid is not None:
-            self._kdtree_cache[eid] = tree
-        return tree
-
-    @staticmethod
-    def _surface_distance_from(point, verts, faces, vertex_index):
-        """Distance from *point* to the faces of a mesh incident on one vertex.
-
-        The narrow phase of calculate_shortest_distance. *vertex_index* is the
-        broad phase's answer — the mesh vertex nearest *point* — and the
-        triangles that share it are the only ones that can carry a closer
-        surface point, so only those are measured.
-
-        Returns None when the mesh has no connectivity or no triangle touches
-        that vertex, which the caller reads as "no narrow-phase improvement"
-        rather than as a measurement.
-        """
-        if faces is None or verts is None:
-            return None
-        incident = faces[np.any(faces == vertex_index, axis=1)]
-        if incident.size == 0:
-            return None
-        distances = _point_to_triangle_distance(
-            point,
-            verts[incident[:, 0]],
-            verts[incident[:, 1]],
-            verts[incident[:, 2]],
-        )
-        if distances.size == 0:
-            return None
-        return float(np.min(distances))
+    def _get_mesh_mm(self, element) -> tuple:
+        """Return an element's ``(vertices, triangles)`` in mm, or ``(None, None)``."""
+        step_id = element.id()
+        if step_id not in self._mesh_cache:
+            self.prefetch_meshes([element], num_threads=1, min_batch=1)
+        return self._mesh_cache.setdefault(step_id, (None, None))
 
     def distance_from_point_mm(self, element, point) -> float | None:
-        """Return the exact distance (mm) from a world point to an element's surface.
-
-        Unlike the narrow phase of calculate_shortest_distance, which only
-        measures the triangles around the nearest vertex, this measures every
-        triangle: a point opposite the middle of a large, sparsely
-        tessellated face (a room's wall face, seen from a window) is often
-        nowhere near any of its vertices. Returns None when the element has no
-        resolvable mesh or numpy is unavailable.
-        """
-        if point is None:
-            return None
-        verts, faces = self._get_mesh_mm(element)
-        if verts is None:
-            return None
-        try:
-            p = np.asarray(point, dtype=float)
-            if faces is None:
-                return round(float(np.min(np.linalg.norm(verts - p, axis=1))), 4)
-            distances = _point_to_triangle_distance(
-                p, verts[faces[:, 0]], verts[faces[:, 1]], verts[faces[:, 2]]
-            )
-            return round(float(np.min(distances)), 4) if distances.size else None
-        except Exception as exc:
-            logger.debug(f"point distance failed for {element}: {exc}")
-            return None
+        """Placeholder: always undetermined. See spec 01, requirement G11."""
+        return None
 
     def calculate_shortest_distance(self, element_a, element_b) -> float | None:
-        """Return the shortest distance between two elements in millimetres.
-
-        Both elements are tessellated in world coordinates and measured in two
-        phases:
-
-          * Broad phase — a scipy cKDTree over one vertex cloud, queried by
-            the other, finds the closest vertex PAIR in O(log N) per query.
-          * Narrow phase — the triangles incident on each of those two
-            vertices are measured against the opposite vertex with
-            _point_to_triangle_distance, giving a true point-to-surface
-            distance rather than a point-to-point one.
-
-        The narrow phase is what closes the mid-span blind spot: two coarse
-        boxes meeting along a face interior — a branch tee landing mid-span on
-        a riser — carry no vertices near the contact patch, so a
-        vertex-to-vertex read put them hundreds of millimetres apart while
-        their surfaces were touching. Measuring to the face reads 0 mm.
-
-        Both directions are measured and the minimum taken, so the result
-        stays symmetric: it does not depend on which cloud builds the tree.
-
-        Tri-state contract — this returns None (Undetermined), never a
-        distance the caller could mistake for a measurement, whenever the
-        separation cannot be established:
-
-          * either element is None, or has no resolvable geometry;
-          * either tessellation is empty;
-          * numpy or scipy is unavailable.
-
-        A caller must therefore treat None as "not assessed" and must not
-        compare it against a clearance threshold.
-
-        Accuracy note: the narrow phase searches only the triangles incident
-        on the broad phase's closest vertex pair, which is exact whenever the
-        true closest surface point lies on one of them — the case for the
-        contact and near-contact geometry proximity checks ask about. It remains an
-        upper bound in the general case (a long sliver face whose nearest
-        point sits far from every vertex of the closest pair), so the result
-        is sound for "are these two elements touching or near-touching?" and
-        still unsuitable for certifying a precise clearance. A mesh whose
-        connectivity the mesher did not supply falls back to the
-        vertex-to-vertex distance.
-
-        Args:
-            element_a: First IFC element.
-            element_b: Second IFC element.
-
-        Returns:
-            Shortest surface distance in mm, or None if undetermined.
-        """
-        if element_a is None or element_b is None:
-            return None
-        if not (_SCIPY_AVAILABLE and _NP_AVAILABLE):
-            logger.debug("shortest distance undetermined — scipy/numpy unavailable")
-            return None
-
-        verts_a, faces_a = self._get_mesh_mm(element_a)
-        if verts_a is None:
-            return None
-        verts_b, faces_b = self._get_mesh_mm(element_b)
-        if verts_b is None:
-            return None
-
-        tree_a = self._get_kdtree(element_a)
-        if tree_a is None:
-            return None
-
-        try:
-            # Broad phase: the closest vertex pair, and the vertex distance
-            # that is the upper bound the narrow phase refines downward.
-            distances, a_indices = tree_a.query(verts_b, k=1)
-            b_index = int(np.argmin(distances))
-            a_index = int(a_indices[b_index])
-            best = float(distances[b_index])
-
-            # Narrow phase, once per direction so the result stays symmetric.
-            for point, verts, faces, index in (
-                (verts_a[a_index], verts_b, faces_b, b_index),
-                (verts_b[b_index], verts_a, faces_a, a_index),
-            ):
-                surface = self._surface_distance_from(point, verts, faces, index)
-                if surface is not None and surface < best:
-                    best = surface
-
-            return round(best, 4)
-        except Exception as exc:
-            logger.debug(f"shortest distance failed for {element_a}/{element_b}: {exc}")
-            return None
+        """Placeholder: always undetermined. See spec 01, requirement G9."""
+        return None
 
     # ── GEOMETRY VALUE DISPATCHER ─────────────────────────────────────────────
 

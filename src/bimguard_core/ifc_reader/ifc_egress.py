@@ -124,15 +124,9 @@ def _dist3(p, q) -> float:
 
 
 def _get_storey_from_element(element) -> str:
-    """Return the IfcBuildingStorey name for any element via ContainedInStructure."""
-    try:
-        for rel in getattr(element, "ContainedInStructure", []):
-            container = rel.RelatingStructure
-            if container.is_a("IfcBuildingStorey"):
-                return getattr(container, "Name", None) or "Unnamed Storey"
-    except Exception:
-        pass
-    return "Unassigned"
+    """Return the name of the storey holding an element, or "Unassigned"."""
+    storey = ifcopenshell.util.element.get_container(element, ifc_class="IfcBuildingStorey")
+    return "Unassigned" if storey is None else storey.Name or "Unnamed Storey"
 
 
 # ── Graph builder ──────────────────────────────────────────────────────────────

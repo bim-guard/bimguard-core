@@ -1,118 +1,8 @@
-"""
-BIMGUARD AI — IFC Parser Module
-OpenBIM compliant: reads any IFC 2x3 or IFC4 file regardless of authoring tool.
-Standard: ISO 16739-1
-Library:  ifcopenshell (open source)
-"""
+"""Read cheap summary and header metadata from an IFC model."""
 
-import uuid
 from dataclasses import dataclass, field
-from typing import Optional
 
 import ifcopenshell
-import ifcopenshell.guid
-import ifcopenshell.util.element
-import ifcopenshell.util.placement
-
-
-@dataclass
-class ParsedElement:
-    """One IFC element extracted from the model, identified by its GlobalId."""
-
-    guid: str
-    name: str
-    ifc_type: str
-    description: str
-    material: str = "Unknown"
-
-
-# Mapping from IFC type to plain English element category
-IFC_SERVICE_LABELS = {
-    "IfcPipeSegment": "Pipework",
-    "IfcFlowSegment": "Flow segment",
-    "IfcPipeFitting": "Pipe fitting",
-    "IfcFlowFitting": "Flow fitting",
-    "IfcValve": "Valve",
-    "IfcPump": "Pump",
-    "IfcHeatExchanger": "Heat exchanger",
-    "IfcDistributionElement": "Distribution element",
-    "IfcMember": "Structural member",
-    "IfcPlate": "Structural plate",
-    "IfcFastener": "Fastener / fixing",
-    "IfcCableSegment": "Cable",
-    "IfcDuctSegment": "Ductwork",
-    "IfcDuctFitting": "Duct fitting",
-}
-
-
-def get_material_name(element, ifc_model) -> str:
-    """Extract primary material name from an IFC element."""
-    try:
-        mats = ifcopenshell.util.element.get_materials(element)
-        if mats:
-            return mats[0].Name if hasattr(mats[0], "Name") else str(mats[0])
-    except Exception:
-        pass
-
-    # Fallback: check material associations directly
-    for rel in getattr(element, "HasAssociations", []):
-        if rel.is_a("IfcRelAssociatesMaterial"):
-            mat = rel.RelatingMaterial
-            if hasattr(mat, "Name"):
-                return mat.Name
-            if hasattr(mat, "ForLayerSet"):
-                layers = mat.ForLayerSet.MaterialLayers
-                if layers:
-                    return layers[0].Material.Name
-    return "Unknown"
-
-
-def parse_ifc_model(model) -> list[ParsedElement]:
-    """Parse an already opened IFC model into elements.
-
-    One entity yields exactly one ParsedElement. IFC classes are a hierarchy —
-    an IfcPipeSegment is also an IfcFlowSegment and an IfcDistributionElement —
-    so ``model.by_type()`` returns the same entity once per matching class in
-    ``IFC_SERVICE_LABELS``. Without the GlobalId guard below, a three-entity
-    model produced eight rows: inflated element counts and duplicate issues
-    raised against a single GlobalId.
-
-    ``IFC_SERVICE_LABELS`` is ordered specific to general and iterated in
-    order, so first-occurrence-wins keeps the most specific class: a pipe
-    segment is reported as IfcPipeSegment, not IfcDistributionElement.
-    """
-    elements = []
-    # A GlobalId identifies exactly one entity in IFC, so a repeat is always
-    # the same element arriving under a broader class.
-    seen_guids: set[str] = set()
-
-    target_types = list(IFC_SERVICE_LABELS.keys())
-
-    for ifc_type in target_types:
-        # IFC2X3/IFC4 differ for some MEP classes; skip unknown classes safely.
-        try:
-            typed_elements = model.by_type(ifc_type)
-        except Exception:
-            continue
-
-        for el in typed_elements:
-            guid = str(getattr(el, "GlobalId", "") or "").strip()
-            if guid:
-                if guid in seen_guids:
-                    continue
-                seen_guids.add(guid)
-
-            elements.append(
-                ParsedElement(
-                    guid=el.GlobalId,
-                    name=el.Name or f"{ifc_type}_{el.id()}",
-                    ifc_type=ifc_type,
-                    description=IFC_SERVICE_LABELS.get(ifc_type, ifc_type),
-                    material=get_material_name(el, model),
-                )
-            )
-
-    return elements
 
 
 #: IFC classes grouped by discipline for the models table's discipline-breakdown
@@ -239,8 +129,8 @@ class IfcModelSummary:
 
     schema: str = ""
     authoring_application: str = ""
-    storey_count: Optional[int] = None
-    element_count: Optional[int] = None
+    storey_count: int | None = None
+    element_count: int | None = None
     discipline_summary: dict[str, int] = field(default_factory=dict)
 
 
@@ -316,50 +206,6 @@ def get_schema_compatibility_note(model) -> str | None:
             "IfcPipeSegment; equivalent flow elements are parsed where available."
         )
     return None
-
-
-def parse_ifc(ifc_path: str) -> list[ParsedElement]:
-    """
-    Backward-compatible wrapper that opens an IFC file and parses elements.
-
-    Args:
-        ifc_path: Path to .ifc file (IFC 2x3 or IFC4)
-
-    Returns:
-        List of ParsedElement dataclass instances
-    """
-    model = ifcopenshell.open(ifc_path)
-    return parse_ifc_model(model)
-
-
-def generate_synthetic_elements(n: int = 10) -> list[ParsedElement]:
-    """Generates synthetic architectural elements for demo and testing use."""
-    scenarios = [
-        ("Main Entry Door", "IfcDoor", "Wood"),
-        ("Corridor Egress Door", "IfcDoor", "Steel"),
-        ("Fire Exit Stair Flight", "IfcStairFlight", "Concrete"),
-        ("Exterior Curtain Wall", "IfcWall", "Glass"),
-        ("Interior Partition Wall", "IfcWallStandardCase", "Gypsum"),
-        ("Primary Structural Column", "IfcColumn", "Steel"),
-        ("Floor Slab Ground", "IfcSlab", "Concrete"),
-        ("Circulation Corridor Space", "IfcSpace", "Air"),
-        ("Office Room Space", "IfcSpace", "Air"),
-        ("Facade Glazing Window", "IfcWindow", "Glass"),
-    ]
-
-    elements = []
-    for i in range(n):
-        name, ifc_type, material = scenarios[i % len(scenarios)]
-        elements.append(
-            ParsedElement(
-                guid=ifcopenshell.guid.compress(uuid.uuid4().hex),
-                name=f"{name} {i + 1}" if n > len(scenarios) else name,
-                ifc_type=ifc_type,
-                description=IFC_SERVICE_LABELS.get(ifc_type, ifc_type),
-                material=material,
-            )
-        )
-    return elements
 
 
 def extract_ifc_header_iso_metadata(ifc_model) -> dict:

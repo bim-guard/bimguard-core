@@ -580,6 +580,11 @@ def _resolve_scaled_bound(raw_value: float, scale: float, offset: float) -> floa
     return round(raw_value * scale + offset, 4)
 
 
+def _property_key(name) -> str:
+    """Spell a property name one way: lower case, letters and digits only."""
+    return "".join(ch for ch in str(name or "").lower() if ch.isalnum())
+
+
 class IFCReader:
     """Full IFC reader for Module 2 compliance extraction."""
 
@@ -683,7 +688,7 @@ class IFCReader:
                 lambda: ElementRoomLinker(
                     self.spatial_adjacency,
                     self.ifc_file,
-                    geometry_extractor=self.geometry_extractor,
+                    self.geometry_extractor,
                 ),
             )
             # Room names are left exactly as the model's author wrote them; a
@@ -1014,13 +1019,7 @@ class IFCReader:
         mat_type = "none"
 
         try:
-            # should_inherit is ifcopenshell's default today, but stated
-            # explicitly: a pipe's material commonly sits on its
-            # IfcPipeSegmentType, and a future default flip would
-            # silently empty `materials` for every such element.
-            mat = ifcopenshell.util.element.get_material(
-                element, should_inherit=True
-            )
+            mat = ifcopenshell.util.element.get_material(element)
             if mat is None:
                 return {"material_type": "none", "layers": [], "materials": []}
 
@@ -1309,35 +1308,36 @@ class IFCReader:
             "warnings": [],
         }
 
-    @classmethod
-    def _needs_room_context(
-        cls,
-        prop_name: str,
-        scope: dict,
-        exceptions: list[dict],
-    ) -> bool:
-        """Whether this rule needs the element's room links resolved.
+    @staticmethod
+    def _needs_room_context(prop_name: str, room_scope: dict) -> bool:
+        """Whether a rule reads a room property or is limited to certain rooms."""
+        key = _property_key(prop_name)
+        return _ROOMS_AVAILABLE and (
+            bool(room_scope) or key in ROOM_DERIVED_PROPERTIES or key in ROOM_LINK_PROPERTIES
+        )
 
-        Room resolution reads relationships (and, for a door or window with no
-        boundary of its own, a wall and some bounding boxes), so it must not run
-        for the rules that never ask about a room. Gated on the rule asking for
-        a room-derived property, or naming a room predicate in its scope or any
-        of its waivers.
+    @classmethod
+    def _room_scope(cls, rule: dict) -> tuple[dict, list[str]]:
+        """Return a rule's room conditions, and a note for each part not supported yet.
+
+        Placeholder: other scope conditions and exceptions are ignored, with a
+        warning. See spec 02.
         """
-        if not _ROOMS_AVAILABLE:
-            return False
-        normalized = str(prop_name or "").replace("_", "").replace(" ", "").lower()
-        if normalized in ROOM_DERIVED_PROPERTIES or normalized in ROOM_LINK_PROPERTIES:
-            return True
-        for predicate in [scope] + [e.get("predicate") or {} for e in exceptions]:
-            if ROOM_SCOPE_KEYS & set(predicate or {}):
-                return True
-        return False
+        stored = rule.get("applies_when")
+        scope = stored if isinstance(stored, dict) else cls._decode_json_val(stored)
+        scope = scope if isinstance(scope, dict) else {}
+        notes = [
+            f"Scope condition {key!r} is not supported yet, so it was ignored."
+            for key in sorted(set(scope) - set(ROOM_SCOPE_KEYS))
+        ]
+        if rule.get("exceptions") not in (None, "", "[]", []):
+            notes.append("Exceptions are not supported yet, so they were ignored.")
+        return {key: scope[key] for key in scope if key in ROOM_SCOPE_KEYS}, notes
 
     @staticmethod
     def _needs_space_counts(prop_name: str) -> bool:
         """Whether the property is one of the per-room element counts."""
-        normalized = str(prop_name or "").replace("_", "").replace(" ", "").lower()
+        normalized = _property_key(prop_name)
         return ROOM_DERIVED_PROPERTIES.get(normalized, "") in (
             "DoorCount",
             "WindowCount",
@@ -1454,7 +1454,7 @@ class IFCReader:
         # `_needs_support_context` already gates on this form, so without it a
         # rule written with underscores rather than PascalCase would pay for
         # the traversal and then fail to read it.
-        prop_key_name = prop_lower_name.replace("_", "").replace(" ", "").replace("-", "")
+        prop_key_name = _property_key(prop_name)
         # A door/window clear dimension is read only where the model states
         # it: its own aliases replace the generic ones, and the geometry pass
         # is skipped (a bounding box measures the frame, not the clear gap).
@@ -1803,16 +1803,6 @@ class IFCReader:
             total_rules,
             _unit_scale_mm,
         )
-        # Index of this batch's rules by reference, so a rule listing waivers
-        # in `exceptions` can have them resolved to the predicates they stand
-        # for here, where the whole rule set is in hand. Module 4 then gates
-        # on plain data and never needs database access of its own.
-        rules_by_reference = {
-            str(r.get("reference") or "").strip(): r
-            for r in rules
-            if str(r.get("reference") or "").strip()
-        }
-
         # Stair context per element, reused across rules that target the same
         # flight/landing/railing.
         _stair_cache: dict[int, dict] = {}
@@ -1825,56 +1815,21 @@ class IFCReader:
 
         for rule_index, rule in enumerate(rules, start=1):
             rule_started_at = time.monotonic()
-            scope_predicate = self._decode_json_obj(rule.get("applies_when"))
-            resolved_exceptions = self._resolve_exceptions(rule, rules_by_reference)
-            # Properties named only by the scope or waiver predicates still
-            # have to be read off each element, or the gates have nothing to
-            # test against.
-            scope_property_names = self._scope_property_names(
-                scope_predicate, resolved_exceptions
-            )
+            room_scope, scope_warnings = self._room_scope(rule)
             target = str(rule.get("target_ifc_class") or "").strip()
             prop_name = str(rule.get("property_name") or "").strip()
             prop_set = str(rule.get("property_set") or "").strip()
             operator = str(rule.get("operator") or "").strip()
             fallback_prop = str(rule.get("fallback_property") or "").strip()
 
-            # A waiver definition states the condition under which another rule
-            # is excused. It makes no claim about the model on its own, so
-            # evaluating it standalone would report a verdict on a requirement
-            # that does not exist, surfacing as MISSING_DATA and
-            # NOT_APPLICABLE rows beside the requirement it belongs to. It still stays in rules_by_reference
-            # above, so the rules that cite it can resolve its predicate.
-            if self._is_waiver_only(operator):
-                logger.info(
-                    "Rule extraction rule=%d/%d reference=%s skipped=waiver_definition operator=%s",
-                    rule_index,
-                    total_rules,
-                    rule.get("reference") or rule.get("id") or "unknown",
-                    operator,
-                )
-                continue
+            needs_stair = _STAIR_AVAILABLE and self._needs_stair_context(prop_name) and self.stair_engine is not None
 
-            needs_stair = _STAIR_AVAILABLE and self._needs_stair_context(
-                prop_name, scope_predicate, resolved_exceptions
-            ) and self.stair_engine is not None
-
-            needs_room = self.room_linker is not None and self._needs_room_context(
-                prop_name, scope_predicate, resolved_exceptions
-            )
+            needs_room = self.room_linker is not None and self._needs_room_context(prop_name, room_scope)
             wants_space_counts = needs_room and self._needs_space_counts(prop_name)
 
-            # A scope that names a room the model does not have is worth saying
-            # so once per rule: it usually means a typo, in the model or in the
-            # rule, and the suggestions say which.
-            scope_warnings: list[str] = []
+            # A room the model does not have usually means a typo in the model or rule.
             if needs_room:
-                for predicate in [scope_predicate] + [
-                    e.get("predicate") or {} for e in resolved_exceptions
-                ]:
-                    for message in self.room_linker.rooms.scope_miss_warnings(predicate):
-                        if message not in scope_warnings:
-                            scope_warnings.append(message)
+                scope_warnings += self.room_linker.rooms.scope_miss_warnings(room_scope)
                 for message in scope_warnings:
                     logger.warning(
                         "Room scope rule=%s: %s",
@@ -2060,24 +2015,6 @@ class IFCReader:
                         el, compare_property, spatial=spatial, unit_scale_mm=_unit_scale_mm
                     )
 
-                # Scope/waiver predicate inputs, through the same cascade. The
-                # loop body is skipped entirely for rules that declare no
-                # predicates, so extraction cost is unchanged for them.
-                scope_values: dict = {}
-                for scope_prop in scope_property_names:
-                    try:
-                        scope_value, _, _ = self._resolve_element_property(
-                            el,
-                            scope_prop,
-                            spatial=spatial,
-                            stair=stair,
-                            unit_scale_mm=_unit_scale_mm,
-                        )
-                    except Exception:
-                        scope_value = None
-                    scope_values[scope_prop] = scope_value
-
-
                 _t2 = _tick()
                 _sub["property-resolve"] = _sub.get("property-resolve", 0.0) + (_t2 - _t)
                 _t = _t2
@@ -2160,10 +2097,6 @@ class IFCReader:
                         # Gap 3: material
                         "materials": list(mat_info.get("materials", [])),
                         "material_layers": list(mat_info.get("layers", [])),
-                        # Properties needed only by this rule's scope/waiver
-                        # predicates, resolved through the same cascade as the
-                        # main property. Empty for rules that declare neither.
-                        "scope_values": scope_values,
                         # The rooms this element connects to. `or None` because
                         # "no room could be linked" is not the claim "this element touches no
                         # room", and an exporter that omits space boundaries
@@ -2216,13 +2149,7 @@ class IFCReader:
                     "unit": str(rule.get("unit") or ""),
                     "severity": str(rule.get("severity") or "mandatory"),
                     "egress_direction": egress_direction,
-                    # Scope narrowing and waivers, carried through for Module 4
-                    # to gate on. Both are empty for every rule that does not
-                    # declare them, which keeps the comparator on its original
-                    # path. Exceptions arrive resolved from references to the
-                    # predicates they stand for, so Module 4 needs no database.
-                    "applies_when": scope_predicate,
-                    "exceptions": resolved_exceptions,
+                    "applies_when": room_scope,
                     # Notes about the rule's own room scope (a room it names that
                     # the model does not have), for the user to act on.
                     "scope_warnings": scope_warnings,
@@ -3003,39 +2930,11 @@ class IFCReader:
         except Exception:
             return 0
 
-    #: Scope predicate key -> IFC property to resolve per element. Mirrors
-    #: ``comparator._SCOPE_NUMERIC_PROPERTIES``; the comparator does
-    #: the comparing, this side only has to know what to fetch.
-    _SCOPE_PROPERTY_SOURCES = {
-        "nominal_diameter_mm": "NominalDiameter",
-        "nominal_diameter_below_mm": "NominalDiameter",
-        # Resolved by the support traversal rather than from a Pset, but it
-        # travels the same route: the comparator reads it out of `scope_values`
-        # and needs no new machinery.
-        "hanger_rod_length_below_mm": "HangerRodLength",
-        "hanger_rod_length_mm": "HangerRodLength",
-        "lateral_brace_spacing_mm": "LateralBraceSpacing",
-        "longitudinal_brace_spacing_mm": "LongitudinalBraceSpacing",
-    }
-
     #: Property names produced by the stair geometry engine (``ifc_stair``),
     #: matched case- and separator-insensitively against a rule's
     #: ``property_name``. No scope/waiver predicate references one yet, so
     #: there is no predicate-key set to check.
     _STAIR_PROPERTIES = frozenset(_STAIR_DERIVED_PROPERTIES)
-
-    #: Operators marking a rule as a waiver *definition* rather than a
-    #: requirement. Such a row states the condition under which some other rule
-    #: is excused; on its own it asserts nothing about the model and has no
-    #: verdict to give, so it is never extracted or evaluated standalone. It
-    #: reaches the comparator only through the `exceptions` of the rule it
-    #: waives, as a resolved predicate.
-    _WAIVER_ONLY_OPERATORS = frozenset({"exempt", "exemption", "waiver"})
-
-    @classmethod
-    def _is_waiver_only(cls, operator: str) -> bool:
-        """Return True when a rule defines a waiver, not a requirement."""
-        return str(operator or "").strip().lower() in cls._WAIVER_ONLY_OPERATORS
 
     @staticmethod
     def _stair_derived_value(prop_key_name: str, stair: dict | None):
@@ -3064,9 +2963,7 @@ class IFCReader:
         return value, {"warnings": context.get("warnings") or []}
 
     @classmethod
-    def _needs_stair_context(
-        cls, prop_name: str, scope: dict, exceptions: list[dict]
-    ) -> bool:
+    def _needs_stair_context(cls, prop_name: str) -> bool:
         """Whether this rule needs the stair geometry engine for its elements.
 
         Gated like the other traversals -- ``IFCStairEngine`` meshes
@@ -3074,78 +2971,8 @@ class IFCReader:
         (not per rule), but a rule that never asks for a stair-derived
         property must not pay even that lookup cost.
         """
-        normalized = str(prop_name or "").replace("_", "").replace(" ", "").lower()
+        normalized = _property_key(prop_name)
         return normalized in cls._STAIR_PROPERTIES
-
-    @staticmethod
-    def _decode_json_obj(value):
-        """Decode a JSON object column (applies_when) into a dict."""
-        if isinstance(value, dict):
-            return value
-        if not value:
-            return {}
-        try:
-            decoded = json.loads(value)
-        except (TypeError, ValueError):
-            return {}
-        return decoded if isinstance(decoded, dict) else {}
-
-    @staticmethod
-    def _decode_json_list(value):
-        """Decode a JSON array column (exceptions) into a list."""
-        if isinstance(value, list):
-            return value
-        if not value:
-            return []
-        try:
-            decoded = json.loads(value)
-        except (TypeError, ValueError):
-            return []
-        return decoded if isinstance(decoded, list) else []
-
-    @classmethod
-    def _resolve_exceptions(cls, rule: dict, rules_by_reference: dict) -> list[dict]:
-        """Turn a rule's `exceptions` references into predicates to evaluate.
-
-        A reference that names no rule in this batch is kept with an empty
-        predicate and marked unresolved, rather than dropped: the comparator
-        treats an empty predicate as undetermined and so declines to waive,
-        which is the safe direction. Silently discarding it would instead make
-        the exemption look considered and rejected.
-        """
-        resolved: list[dict] = []
-        for entry in cls._decode_json_list(rule.get("exceptions")):
-            if isinstance(entry, dict):
-                # An inline predicate, already in the shape Module 4 wants.
-                resolved.append(entry)
-                continue
-            ref = str(entry).strip()
-            if not ref:
-                continue
-            source = rules_by_reference.get(ref)
-            if source is None:
-                resolved.append({"reference": ref, "predicate": {}, "unresolved": True})
-                continue
-            resolved.append(
-                {
-                    "reference": ref,
-                    "label": str(source.get("description") or ref),
-                    "predicate": cls._decode_json_obj(source.get("applies_when")),
-                }
-            )
-        return resolved
-
-    @classmethod
-    def _scope_property_names(cls, scope: dict, exceptions: list[dict]) -> set:
-        """Return the IFC properties the scope and waiver predicates need."""
-        wanted = set()
-        predicates = [scope] + [e.get("predicate") or {} for e in exceptions]
-        for predicate in predicates:
-            for key in predicate or {}:
-                prop = cls._SCOPE_PROPERTY_SOURCES.get(key)
-                if prop:
-                    wanted.add(prop)
-        return wanted
 
     @staticmethod
     def _decode_json_val(v):
