@@ -1,9 +1,86 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
-from typing import Any, Optional, Protocol, runtime_checkable
+from typing import Any, Mapping, Optional, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
+
+
+@dataclass(frozen=True)
+class Threshold:
+    """Single numeric compliance threshold resolved from a compiled ruleset."""
+
+    key: str
+    value: float
+    unit: str = ""
+    reference: str = ""
+    rule_id: str = ""
+
+
+@dataclass(frozen=True)
+class RuleRecord:
+    """Immutable normalized rule record inside a CompiledRuleset."""
+
+    rule_id: str
+    mechanism: str = "CODE"
+    target_ifc_class: str = ""
+    property_name: str = ""
+    operator: str = ">="
+    check_value: Any = None
+    unit: str = ""
+    reference: str = ""
+
+
+@dataclass(frozen=True)
+class CompiledRuleset:
+    """Immutable, digest-stamped ruleset passed into pure core engines."""
+
+    jurisdiction: str
+    ruleset_id: str
+    thresholds: Mapping[str, Threshold] = field(default_factory=dict)
+    rules: tuple[RuleRecord, ...] = ()
+    digest: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.digest:
+            object.__setattr__(self, "digest", self.compute_digest())
+
+    def compute_digest(self) -> str:
+        """Compute deterministic SHA-256 digest of thresholds and rules."""
+        payload = {
+            "jurisdiction": self.jurisdiction,
+            "ruleset_id": self.ruleset_id,
+            "thresholds": {
+                k: {
+                    "value": t.value,
+                    "unit": t.unit,
+                    "reference": t.reference,
+                    "rule_id": t.rule_id,
+                }
+                for k, t in sorted(self.thresholds.items())
+            },
+            "rules": [
+                {
+                    "rule_id": r.rule_id,
+                    "mechanism": r.mechanism,
+                    "target_ifc_class": r.target_ifc_class,
+                    "property_name": r.property_name,
+                    "operator": r.operator,
+                    "check_value": r.check_value,
+                    "unit": r.unit,
+                    "reference": r.reference,
+                }
+                for r in self.rules
+            ],
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def get_threshold(self, key: str) -> Threshold | None:
+        """Return Threshold for semantic key, or None if not configured."""
+        return self.thresholds.get(key)
 
 
 class RuleEvaluationRequest(BaseModel):
@@ -94,4 +171,5 @@ class RuleEvaluator(Protocol):
         element: Any,
         *,
         context: RuleEvaluationContext | RuleEvaluationRequest | None = None,
+        rules: CompiledRuleset | None = None,
     ) -> RuleEvaluationResult | dict[str, Any]: ...
