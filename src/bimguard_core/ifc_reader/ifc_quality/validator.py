@@ -5,7 +5,7 @@ Validates IFC files for labeling quality, GUID coverage, and property
 coverage. Scores 0-100% on each metric and returns an overall score.
 
 Usage:
-    from app.modules.ifc_quality.validator import IFCValidator, validate_ifc_file
+    from bimguard_core.ifc_reader.ifc_quality.validator import IFCValidator, validate_ifc_file
 
     results = validate_ifc_file("building.ifc")
     if results["overall"]["score"] >= 80:

@@ -5,7 +5,7 @@ Creates well-formed IFC test files with proper hierarchy, GUIDs, names,
 and property sets — ready for Module 2 compliance extraction.
 
 Usage:
-    from app.modules.ifc_quality.generator import generate_compliance_test_file
+    from bimguard_core.ifc_reader.ifc_quality.generator import generate_compliance_test_file
 
     path = generate_compliance_test_file("test_compliance.ifc")
 """

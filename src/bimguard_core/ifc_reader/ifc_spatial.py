@@ -700,21 +700,6 @@ def check_daylight_ratios(
         return []
 
     if min_ratio is None:
-        try:
-            from app.services.rules_service import RuleService
-
-            for r in RuleService().list_by_ruleset("BUILDING-CODE-PART9"):
-                ref = str(r.get("reference") or "")
-                prop = str(r.get("property_name") or "")
-                unit = str(r.get("unit") or "").lower()
-                if "9.7.2.3" in ref or prop == "DaylightRatio" or (unit == "ratio" and "9.7.2" in ref):
-                    val = r.get("check_value")
-                    if val is not None and 0.0 < float(val) <= 1.0:
-                        min_ratio = float(val)
-                        break
-        except Exception:
-            pass
-    if min_ratio is None:
         return []
     required_ratio = min_ratio
 
@@ -947,31 +932,6 @@ def check_egress_window_openings(
         and min_clear_height_mm is None
         and max_sill_height_mm is None
     ):
-        try:
-            from app.services.rules_service import RuleService
-
-            for r in RuleService().list_by_ruleset("BUILDING-CODE-PART9"):
-                prop = str(r.get("property_name") or "")
-                val = r.get("check_value")
-                if val is None:
-                    continue
-                if prop == "EgressWindowClearArea":
-                    min_clear_area_m2 = float(val)
-                elif prop == "EgressWindowClearWidth":
-                    min_clear_width_mm = float(val)
-                elif prop == "EgressWindowClearHeight":
-                    min_clear_height_mm = float(val)
-                elif prop == "EgressWindowMaxSillHeight":
-                    max_sill_height_mm = float(val)
-        except Exception:
-            pass
-
-    if (
-        min_clear_area_m2 is None
-        and min_clear_width_mm is None
-        and min_clear_height_mm is None
-        and max_sill_height_mm is None
-    ):
         return []
 
     windows_by_space, undetermined_reason = _place_windows(adjacency, room_linker)
@@ -1111,18 +1071,6 @@ def check_fire_separation(
     if not adjacency.has_boundaries:
         return []
 
-    if min_rating_min is None:
-        try:
-            from app.services.rules_service import RuleService
-
-            for r in RuleService().list_by_ruleset("BUILDING-CODE-PART9"):
-                if "9.10.9" in str(r.get("reference") or "") and str(r.get("target_ifc_class") or "") == "IfcWall":
-                    val = r.get("check_value")
-                    if val is not None and float(val) > 1.0:
-                        min_rating_min = float(val)
-                        break
-        except Exception:
-            pass
     if min_rating_min is None:
         return []
     required_min = min_rating_min

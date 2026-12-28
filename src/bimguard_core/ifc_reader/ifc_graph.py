@@ -12,12 +12,9 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import networkx as nx
-
-if TYPE_CHECKING:
-    from app.services.graph_database import GraphService
 
 try:
     import ifcopenshell
@@ -407,7 +404,7 @@ def build_ifc_graph_summary(
 
 def ingest_ifc_to_graph(
     model_or_path: Any,
-    graph_service: GraphService,
+    graph_service: Any,
     *,
     project_id: str | None = None,
     include_psets: bool = False,

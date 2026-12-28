@@ -2412,7 +2412,7 @@ class IFCReader:
         except (TypeError, ValueError):
             return None
 
-    def _get_code_warning_context(self) -> dict:
+    def _get_code_warning_context(self, rules: list[dict] | None = None) -> dict:
         """Return DB-backed references/limits used in Tier 2/3 warning text.
 
         Numeric thresholds (daylight_ratio, fire_min, travel_max) stay None
@@ -2439,11 +2439,7 @@ class IFCReader:
             "egress_window_max_sill_mm": None,
         }
 
-        try:
-            from app.services.rules_service import RuleService
-
-            rules = RuleService().list_code_rules()
-        except Exception:
+        if not rules:
             return context
 
         def _matches(row: dict, token: str) -> bool:

@@ -171,6 +171,17 @@ _ATTRIBUTE_PSETS = frozenset(
 )
 
 
+_bsdd_ontology_provider = None
+
+
+def register_bsdd_ontology_provider(provider) -> None:
+    """Register an optional zero-arg callable returning a bSDD ontology repository."""
+    global _bsdd_ontology_provider
+    _bsdd_ontology_provider = provider
+    _property_set_members.cache_clear()
+    _bsdd_property_names.cache_clear()
+
+
 @lru_cache(maxsize=1)
 def _property_set_members() -> dict[str, frozenset[str]]:
     """Every bSDD property-set name mapped to the properties it actually contains.
@@ -180,10 +191,10 @@ def _property_set_members() -> dict[str, frozenset[str]]:
     is what catches an invented name like ``Qto_DoorBaseQuantities.QtoWidth``: the set is real,
     ``QtoWidth`` is not one of its members (the real name is ``Width``). Empty when bSDD isn't loadable.
     """
+    if _bsdd_ontology_provider is None:
+        return {}
     try:
-        from app.services.bsdd_ontology_repository import get_bsdd_ontology_repository
-
-        return get_bsdd_ontology_repository().known_property_set_members()
+        return _bsdd_ontology_provider().known_property_set_members()
     except Exception:  # noqa: BLE001 - grading must never fail just because bSDD isn't loadable
         return {}
 
@@ -191,10 +202,10 @@ def _property_set_members() -> dict[str, frozenset[str]]:
 @lru_cache(maxsize=1)
 def _bsdd_property_names() -> frozenset[str]:
     """Normalised names of every property the local bSDD dictionary defines (empty if unavailable)."""
+    if _bsdd_ontology_provider is None:
+        return frozenset()
     try:
-        from app.services.bsdd_ontology_repository import get_bsdd_ontology_repository
-
-        return get_bsdd_ontology_repository().known_property_names()
+        return _bsdd_ontology_provider().known_property_names()
     except Exception:  # noqa: BLE001 - grading must never fail just because bSDD isn't loadable
         return frozenset()
 

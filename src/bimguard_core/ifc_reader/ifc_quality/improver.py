@@ -4,7 +4,7 @@ ifc_quality/improver.py
 Adds missing GUIDs, names, and default property sets to low-quality IFC files.
 
 Usage:
-    from app.modules.ifc_quality.improver import improve_ifc_file
+    from bimguard_core.ifc_reader.ifc_quality.improver import improve_ifc_file
 
     improve_ifc_file("original.ifc", "improved.ifc")
 """

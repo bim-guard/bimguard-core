@@ -18,35 +18,57 @@ already uses for building-wide checks.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from pyshacl import validate as pyshacl_validate
 from rdflib import Graph
 
 from bimguard_core._helpers.logging import get_logger
-from bimguard_core.contracts import RuleEvaluationContext, RuleEvaluator
-from bimguard_core.contracts import RuleEvaluationRequest, RuleEvaluationResult
 from bimguard_core._helpers.shacl_generator import compile_shapes
-
-if TYPE_CHECKING:
-    from app.services.rules_service import RuleService
+from bimguard_core.contracts import (
+    CompiledRuleset,
+    RuleEvaluationContext,
+    RuleEvaluationRequest,
+    RuleEvaluationResult,
+    RuleEvaluator,
+)
 
 logger = get_logger(__name__)
 
 
 class ShaclComplianceEngine(RuleEvaluator):
-    """Validates a BOT data graph against DB-compiled SHACL shapes."""
+    """Validates a BOT data graph against compiled SHACL shapes."""
 
-    def __init__(self, *, rules_service: RuleService | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        rules_service: Any | None = None,
+        rules: CompiledRuleset | None = None,
+    ) -> None:
         self.rule_type = "CODE-SHACL"
         self._rules_service = rules_service
+        self._compiled_ruleset = rules
 
     def compile_shapes_for_ruleset(self, ruleset_id: str) -> Graph:
-        """Compile every SHACL-eligible rule in a ruleset into a shapes graph."""
-        from app.services.rules_service import RuleService
-
-        svc = self._rules_service or RuleService()
-        rules = svc.list_by_ruleset(ruleset_id)
+        """Compile SHACL-eligible rules from injected rules_service or CompiledRuleset."""
+        if self._compiled_ruleset is not None:
+            raw_rules = [
+                {
+                    "rule_id": r.rule_id,
+                    "mechanism": r.mechanism,
+                    "target_ifc_class": r.target_ifc_class,
+                    "property_name": r.property_name,
+                    "operator": r.operator,
+                    "check_value": r.check_value,
+                    "unit": r.unit,
+                    "reference": r.reference,
+                }
+                for r in self._compiled_ruleset.rules
+            ]
+            return compile_shapes(raw_rules)
+        if self._rules_service is None:
+            return Graph()
+        rules = self._rules_service.list_by_ruleset(ruleset_id)
         return compile_shapes(rules)
 
     def evaluate(
@@ -54,6 +76,7 @@ class ShaclComplianceEngine(RuleEvaluator):
         element: Any,
         *,
         context: RuleEvaluationContext | RuleEvaluationRequest | None = None,
+        rules: CompiledRuleset | None = None,
     ) -> RuleEvaluationResult:
         """Validate `element` (a BOT `rdflib.Graph`) against SHACL shapes.
 
@@ -69,6 +92,24 @@ class ShaclComplianceEngine(RuleEvaluator):
 
         shapes_graph = metadata.get("shapes_graph")
         ruleset_id = metadata.get("ruleset_id")
+        active_rules = rules or self._compiled_ruleset
+
+        if shapes_graph is None and active_rules is not None:
+            raw_rules = [
+                {
+                    "rule_id": r.rule_id,
+                    "mechanism": r.mechanism,
+                    "target_ifc_class": r.target_ifc_class,
+                    "property_name": r.property_name,
+                    "operator": r.operator,
+                    "check_value": r.check_value,
+                    "unit": r.unit,
+                    "reference": r.reference,
+                }
+                for r in active_rules.rules
+            ]
+            shapes_graph = compile_shapes(raw_rules)
+            ruleset_id = ruleset_id or active_rules.ruleset_id
 
         if shapes_graph is None:
             if not ruleset_id:

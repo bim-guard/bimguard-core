@@ -13,7 +13,7 @@ Engines:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from bimguard_core._helpers.logging import get_logger
 from bimguard_core.contracts import (
@@ -23,9 +23,6 @@ from bimguard_core.contracts import (
     RuleEvaluationResult,
     RuleEvaluator,
 )
-
-if TYPE_CHECKING:
-    from app.services.rules_service import RuleService
 
 logger = get_logger(__name__)
 
@@ -50,7 +47,7 @@ class EgressAnalysisEngine(RuleEvaluator):
     def __init__(
         self,
         *,
-        rules_service: RuleService | None = None,
+        rules_service: Any | None = None,
         rules: CompiledRuleset | None = None,
     ) -> None:
         """Initialize with optional compiled ruleset or legacy rules_service."""
@@ -376,7 +373,7 @@ class SpatialDaylightEngine(RuleEvaluator):
     def __init__(
         self,
         *,
-        rules_service: RuleService | None = None,
+        rules_service: Any | None = None,
         rules: CompiledRuleset | None = None,
     ) -> None:
         """Initialize with optional compiled ruleset or legacy rules_service."""

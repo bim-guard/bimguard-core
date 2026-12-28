@@ -309,17 +309,12 @@ def check_exit_count(ifc_file, min_exits: int | None = None) -> dict:
         }
     """
     if min_exits is None:
-        try:
-            from app.services.rules_service import RuleService
-
-            for r in RuleService().list_by_ruleset("BUILDING-CODE-PART9"):
-                if "9.9.4.1" in str(r.get("reference") or ""):
-                    val = r.get("check_value")
-                    if val is not None:
-                        min_exits = int(float(val))
-                        break
-        except Exception:
-            pass
+        return {
+            "total_exterior_doors": 0,
+            "exits_per_storey": {},
+            "results": [],
+            "warnings": ["No min_exits threshold supplied."],
+        }
 
     if ifc_file is None:
         return {
@@ -397,18 +392,6 @@ def check_egress_travel_distance(
     if not _NX_AVAILABLE:
         return []
 
-    if max_distance_m is None:
-        try:
-            from app.services.rules_service import RuleService
-
-            for r in RuleService().list_by_ruleset("BUILDING-CODE-PART9"):
-                if "9.9.10.1" in str(r.get("reference") or ""):
-                    val = r.get("check_value")
-                    if val is not None:
-                        max_distance_m = float(val)
-                        break
-        except Exception:
-            pass
     if max_distance_m is None:
         return []
     required_max_m = max_distance_m

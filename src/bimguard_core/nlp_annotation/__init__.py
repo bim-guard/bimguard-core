@@ -21,7 +21,7 @@ These annotations are:
        without any interface changes.
 
 Usage:
-    from app.modules.nlp_annotation import NLPAnnotator
+    from bimguard_core.nlp_annotation import NLPAnnotator
 
     # Takes ConfidenceScorer output, returns annotated version
     annotated_chunks = NLPAnnotator().annotate(final_chunks)
@@ -39,10 +39,7 @@ from .doclang_annotator import parse_otsl_table_text as parse_otsl_table_text
 try:
     from .ifc_mapping import CODE_TO_IFC_MAP
 except ImportError:
-    try:
-        from app.modules.config import CODE_TO_IFC_MAP
-    except ImportError:
-        CODE_TO_IFC_MAP = {}
+    CODE_TO_IFC_MAP = {}
 
 
 class NLPAnnotator:
