@@ -85,7 +85,12 @@ except ImportError:
     _ROOMS_AVAILABLE = False
 
 try:
-    from .ifc_egress import IFCEgressGraph, check_egress_travel_distance, check_exit_count
+    from .ifc_egress import (
+        NO_ROUTE,
+        IFCEgressGraph,
+        check_egress_travel_distance,
+        check_exit_count,
+    )
     _EGRESS_AVAILABLE = True
 except ImportError:
     _EGRESS_AVAILABLE = False
@@ -2717,7 +2722,10 @@ class IFCReader:
             )
         else:
             travel_max_label = f"{int(travel_max)}" if travel_max.is_integer() else str(travel_max)
-            td_fails = sum(1 for r in travel_distance if not r["passes"])
+            unknown = [r for r in travel_distance if r["undetermined"]]
+            if unknown:
+                warnings.append(f"Travel distance was not assessed for {len(unknown)} room(s). {NO_ROUTE}")
+            td_fails = sum(1 for r in travel_distance if not r["passes"] and not r["undetermined"])
             if td_fails:
                 warnings.append(
                     f"{td_fails} habitable space(s) exceed the {travel_ref} "

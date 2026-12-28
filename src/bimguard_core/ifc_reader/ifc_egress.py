@@ -46,6 +46,14 @@ except ImportError:
     _GEOMETRY_AVAILABLE = False
 
 
+#: A room that is really cut off looks the same as a door, or a door's link to its
+#: rooms, that is missing from the model. The second is far more common.
+NO_ROUTE = (
+    "No route through doors to an exit was found. A door, or its link to a room, "
+    "may be missing from the model."
+)
+
+
 # ── Helpers ────────────────────────────────────────────────────────────────────
 # _is_exterior_door is now shared from ifc_spatial (tri-state: True/False/None
 # — None means "no reliable IsExternal data", not "interior"). Both call
@@ -340,7 +348,8 @@ def check_egress_travel_distance(
 
     Returns an empty list without ``max_distance_m``: there is no limit to judge by.
 
-    Returns one result dict per habitable space.
+    Returns one result dict per habitable space. A room with no route to an
+    exit is ``undetermined`` (``passes`` False), not a failure: see NO_ROUTE.
     """
     if not _NX_AVAILABLE:
         return []
@@ -402,6 +411,8 @@ def check_egress_travel_distance(
                 "required_max_m": required_max_m,
                 "passes": False,
                 "no_path": True,
+                "undetermined": True,
+                "undetermined_reason": NO_ROUTE,
                 "severity": "mandatory",
             })
         else:
@@ -417,6 +428,8 @@ def check_egress_travel_distance(
                 "required_max_m": required_max_m,
                 "passes": passes,
                 "no_path": False,
+                "undetermined": False,
+                "undetermined_reason": None,
                 "severity": "mandatory",
             })
 

@@ -22,6 +22,7 @@ from bimguard_core.contracts import (
     RuleEvaluationResult,
     RuleEvaluator,
 )
+from bimguard_core.ifc_reader.ifc_egress import NO_ROUTE
 
 _NO_RULES = CompiledRuleset(jurisdiction="", ruleset_id="")
 _WINDOW_LIMITS = ("clear_area_m2", "clear_width_mm", "clear_height_mm", "max_sill_height_mm")
@@ -249,11 +250,11 @@ class EgressAnalysisEngine(RuleEvaluator):
                 action="No rule was found for maximum egress travel distance",
             )
         elif no_path:
-            passes = False
-            band = "Critical"
-            score = 1.0
-            status = "FAIL"
-            action = "No path from space to exterior exit; verify door boundaries and egress corridors"
+            passes = None
+            band = None
+            score = 0.0
+            status = "NOT_ASSESSED"
+            action = NO_ROUTE
         else:
             travel_val = float(travel_m)
             passes = travel_val <= max_dist

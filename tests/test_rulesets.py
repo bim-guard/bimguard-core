@@ -120,6 +120,23 @@ def test_a_stricter_pack_fails_the_same_model(tmp_path):
     assert [r["passes"] for r in egress["travel_distance"]] == [False]
 
 
+def test_a_room_without_a_route_is_not_assessed(tmp_path):
+    path = tmp_path / "cut-off.ifc"
+    model = flat("Entree", "Salon", "Chambre")
+    # Take out the door between the last two rooms, as an incomplete export would.
+    model.remove(model.by_type("IfcDoor")[-1])
+    model.write(str(path))
+    egress = IFCReader(path, compile_ruleset([PACK, FRENCH])).extract_egress_checks()
+
+    results = {r["space_name"]: (r["passes"], r["undetermined"]) for r in egress["travel_distance"]}
+    assert results == {"Salon": (True, False), "Chambre": (False, True)}
+    assert any("not assessed for 1 room(s)" in warning for warning in egress["warnings"])
+    assert not any("exceed" in warning for warning in egress["warnings"])
+
+    judged = EgressAnalysisEngine().evaluate({"space_guid": "A", "no_path": True}, rules=compile_ruleset([PACK]))
+    assert judged.status == "NOT_ASSESSED"
+
+
 def test_garages_need_words_and_a_limit(tmp_path):
     ruleset = compile_ruleset([PACK, FRENCH])
     checks = read(tmp_path, "Garage", "Salon", ruleset=ruleset).extract_spatial_checks()["garage_separation"]
