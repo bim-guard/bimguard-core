@@ -35,12 +35,6 @@ from .dimension_extractor import DimensionExtractor
 from .doclang_annotator import DocLangAnnotator, DocLangNode
 from .doclang_annotator import parse_otsl_table_text as parse_otsl_table_text
 
-# IFC entity map
-try:
-    from .ifc_mapping import CODE_TO_IFC_MAP
-except ImportError:
-    CODE_TO_IFC_MAP = {}
-
 
 class NLPAnnotator:
     """
@@ -48,7 +42,13 @@ class NLPAnnotator:
     with a structured pre-analysis preamble for the downstream LLM.
     """
 
-    def __init__(self):
+    def __init__(self, ifc_terms: dict[str, str] | None = None):
+        """``ifc_terms`` maps words in the text to IFC classes, e.g. ``{"door": "IfcDoor"}``.
+
+        They depend on the language of the code, so core has none of its own.
+        Put longer phrases first: the first match wins.
+        """
+        self._ifc_terms = ifc_terms or {}
         self._deontic   = DeonticExtractor()
         self._condition = ConditionParser()
         self._crossref  = CrossRefResolver()
@@ -112,7 +112,7 @@ class NLPAnnotator:
         validate_xsd: bool = True,
     ) -> tuple[str, list[DocLangNode]]:
         """Annotate a DocLang XML document with linguistic analysis and XSD validation."""
-        annotator = DocLangAnnotator(code_to_ifc_map=CODE_TO_IFC_MAP)
+        annotator = DocLangAnnotator(code_to_ifc_map=self._ifc_terms)
         return annotator.annotate_doclang(
             xml_content,
             inject_custom_markup=inject_custom_markup,
@@ -121,12 +121,12 @@ class NLPAnnotator:
 
     def doclang_to_chunks(self, xml_content: str) -> list[dict]:
         """Convert DocLang XML directly into ConfidenceScorer-compatible chunks with NLP preambles."""
-        annotator = DocLangAnnotator(code_to_ifc_map=CODE_TO_IFC_MAP)
+        annotator = DocLangAnnotator(code_to_ifc_map=self._ifc_terms)
         return annotator.doclang_to_chunks(xml_content)
 
     def doclang_to_text(self, xml_content: str) -> str:
         """Extract plain text from DocLang XML."""
-        annotator = DocLangAnnotator(code_to_ifc_map=CODE_TO_IFC_MAP)
+        annotator = DocLangAnnotator(code_to_ifc_map=self._ifc_terms)
         return annotator.doclang_to_text(xml_content)
 
     # ── Private ───────────────────────────────────────────────────────────────
@@ -156,7 +156,7 @@ class NLPAnnotator:
         seen_ifc: set = set()
         lower = text.lower()
 
-        for surface, ifc_class in CODE_TO_IFC_MAP.items():
+        for surface, ifc_class in self._ifc_terms.items():
             # Whole-word match
             if re.search(rf'\b{re.escape(surface)}s?\b', lower):
                 if ifc_class not in seen_ifc:

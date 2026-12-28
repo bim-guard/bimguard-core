@@ -21,7 +21,6 @@ from __future__ import annotations
 from typing import Any
 
 from pyshacl import validate as pyshacl_validate
-from rdflib import Graph
 
 from bimguard_core._helpers.logging import get_logger
 from bimguard_core._helpers.shacl_generator import compile_shapes
@@ -42,34 +41,10 @@ class ShaclComplianceEngine(RuleEvaluator):
     def __init__(
         self,
         *,
-        rules_service: Any | None = None,
         rules: CompiledRuleset | None = None,
     ) -> None:
         self.rule_type = "CODE-SHACL"
-        self._rules_service = rules_service
         self._compiled_ruleset = rules
-
-    def compile_shapes_for_ruleset(self, ruleset_id: str) -> Graph:
-        """Compile SHACL-eligible rules from injected rules_service or CompiledRuleset."""
-        if self._compiled_ruleset is not None:
-            raw_rules = [
-                {
-                    "rule_id": r.rule_id,
-                    "mechanism": r.mechanism,
-                    "target_ifc_class": r.target_ifc_class,
-                    "property_name": r.property_name,
-                    "operator": r.operator,
-                    "check_value": r.check_value,
-                    "unit": r.unit,
-                    "reference": r.reference,
-                }
-                for r in self._compiled_ruleset.rules
-            ]
-            return compile_shapes(raw_rules)
-        if self._rules_service is None:
-            return Graph()
-        rules = self._rules_service.list_by_ruleset(ruleset_id)
-        return compile_shapes(rules)
 
     def evaluate(
         self,
@@ -81,8 +56,8 @@ class ShaclComplianceEngine(RuleEvaluator):
         """Validate `element` (a BOT `rdflib.Graph`) against SHACL shapes.
 
         `context.metadata` (or `context` itself when a `RuleEvaluationRequest`)
-        may carry a precompiled `shapes_graph`, or a `ruleset_id` to compile
-        one from the DB. Neither present means there is nothing to check --
+        may carry a precompiled `shapes_graph`. Without one, the shapes come from
+        the ruleset. With neither there is nothing to check --
         that is NOT_ASSESSED, never a silent PASS.
         """
         data_graph = element
@@ -112,14 +87,12 @@ class ShaclComplianceEngine(RuleEvaluator):
             ruleset_id = ruleset_id or active_rules.ruleset_id
 
         if shapes_graph is None:
-            if not ruleset_id:
-                return RuleEvaluationResult(
-                    rule_type=self.rule_type,
-                    status="NOT_ASSESSED",
-                    details={"reason": "No shapes_graph or ruleset_id supplied"},
-                    action="Provide a compiled SHACL shapes graph or a ruleset_id to compile one",
-                )
-            shapes_graph = self.compile_shapes_for_ruleset(ruleset_id)
+            return RuleEvaluationResult(
+                rule_type=self.rule_type,
+                status="NOT_ASSESSED",
+                details={"reason": "No shapes_graph or ruleset supplied", "ruleset_id": ruleset_id},
+                action="Provide a compiled SHACL shapes graph or a ruleset",
+            )
 
         if len(shapes_graph) == 0:
             return RuleEvaluationResult(

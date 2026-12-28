@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Mapping, Optional, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -34,6 +34,32 @@ class RuleRecord:
 
 
 @dataclass(frozen=True)
+class RoomGroup:
+    """Which rooms belong together, decided by words in the room's name.
+
+    ``except_words`` win over ``words``. ``otherwise`` answers for a name with neither.
+    """
+
+    words: tuple[str, ...] = ()
+    except_words: tuple[str, ...] = ()
+    otherwise: bool = False
+
+    def includes(self, room_name: str | None) -> bool:
+        name = (room_name or "").lower()
+        if any(word in name for word in self.except_words):
+            return False
+        return self.otherwise or any(word in name for word in self.words)
+
+
+@dataclass(frozen=True)
+class RoomVocabulary:
+    """How a language and code name rooms. Empty by default: core knows no room words."""
+
+    types: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    groups: Mapping[str, RoomGroup] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class CompiledRuleset:
     """Immutable, digest-stamped ruleset passed into pure core engines."""
 
@@ -41,6 +67,8 @@ class CompiledRuleset:
     ruleset_id: str
     thresholds: Mapping[str, Threshold] = field(default_factory=dict)
     rules: tuple[RuleRecord, ...] = ()
+    rooms: RoomVocabulary = field(default_factory=RoomVocabulary)
+    window_openings: Mapping[str, tuple[float, float]] = field(default_factory=dict)
     digest: str = ""
 
     def __post_init__(self) -> None:
@@ -48,7 +76,7 @@ class CompiledRuleset:
             object.__setattr__(self, "digest", self.compute_digest())
 
     def compute_digest(self) -> str:
-        """Compute deterministic SHA-256 digest of thresholds and rules."""
+        """SHA-256 of everything here that can change a result."""
         payload = {
             "jurisdiction": self.jurisdiction,
             "ruleset_id": self.ruleset_id,
@@ -74,6 +102,9 @@ class CompiledRuleset:
                 }
                 for r in self.rules
             ],
+            "room_types": {name: list(phrases) for name, phrases in self.rooms.types.items()},
+            "room_groups": {name: asdict(group) for name, group in self.rooms.groups.items()},
+            "window_openings": {kind: list(shares) for kind, shares in self.window_openings.items()},
         }
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -81,6 +112,16 @@ class CompiledRuleset:
     def get_threshold(self, key: str) -> Threshold | None:
         """Return Threshold for semantic key, or None if not configured."""
         return self.thresholds.get(key)
+
+    def value(self, key: str) -> float | None:
+        """The number for a limit, or None if this ruleset does not set it."""
+        limit = self.thresholds.get(key)
+        return None if limit is None else limit.value
+
+    def reference(self, key: str) -> str:
+        """Where a limit comes from, for reports."""
+        limit = self.thresholds.get(key)
+        return limit.reference if limit else ""
 
 
 class RuleEvaluationRequest(BaseModel):

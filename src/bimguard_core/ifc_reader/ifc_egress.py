@@ -34,6 +34,8 @@ try:
 except ImportError:
     _IFC_AVAILABLE = False
 
+from bimguard_core.contracts import RoomGroup
+
 from .ifc_spatial import _is_exterior_door
 
 try:
@@ -42,27 +44,6 @@ try:
     _GEOMETRY_AVAILABLE = True
 except ImportError:
     _GEOMETRY_AVAILABLE = False
-
-
-# No hardcoded fallback limits here by design: a rule not configured in
-# BUILDING-CODE-PART9 means this check has nothing to verify against, not
-# that some residential default silently applies. See check_exit_count()
-# and check_egress_travel_distance() below.
-
-# Space-name keywords for classifying habitable vs non-habitable rooms.
-# Habitable rooms are those travel-distance limits apply to.
-_HABITABLE_KW = frozenset([
-    "bedroom", "living", "dining", "kitchen", "study", "office",
-    "lounge", "recreation", "family", "playroom", "den", "library",
-    "master", "loft", "great room", "guest", "media", "gym",
-])
-
-_NON_HABITABLE_KW = frozenset([
-    "bathroom", "toilet", "wc", "closet", "utility", "laundry",
-    "storage", "hallway", "corridor", "foyer", "lobby", "stair",
-    "mechanical", "electrical", "garage", "balcony", "crawl", "attic",
-    "pantry", "mudroom",
-])
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -103,21 +84,6 @@ def _space_display_name(space) -> str:
     )
 
 
-def _is_habitable(name: str) -> bool:
-    """
-    Classify a space as habitable (travel-distance limit applies).
-    Defaults to True (conservative) for spaces whose name matches neither list.
-    """
-    n = name.lower()
-    for kw in _NON_HABITABLE_KW:
-        if kw in n:
-            return False
-    for kw in _HABITABLE_KW:
-        if kw in n:
-            return True
-    return True  # unknown → treat as habitable
-
-
 def _dist3(p, q) -> float:
     """3D Euclidean distance between two (x, y, z) points."""
     return math.sqrt((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 + (p[2] - q[2]) ** 2)
@@ -144,7 +110,12 @@ class IFCEgressGraph:
     Exits  : spaces that contain at least one exterior door (IsExternal=True)
     """
 
-    def __init__(self, adjacency, geometry_extractor: "IFCGeometryExtractor | None" = None):
+    def __init__(
+        self,
+        adjacency,
+        geometry_extractor: "IFCGeometryExtractor | None" = None,
+        habitable: RoomGroup | None = None,
+    ):
         """
         Args:
             adjacency: IFCSpatialAdjacency instance (already built).
@@ -152,9 +123,12 @@ class IFCEgressGraph:
                 same ifc_file, reused for real centroid-based edge weights.
                 Omit to always use the sqrt(area) estimate (e.g. in tests
                 that build a graph without a full geometry pipeline).
+            habitable: the rooms people must be able to leave. Every room
+                counts when the ruleset does not say.
         """
         self.adjacency = adjacency
         self.geometry_extractor = geometry_extractor
+        self._habitable = habitable or RoomGroup(otherwise=True)
         self.graph: "nx.Graph | None" = None
         self._exit_spaces: set[str] = set()
         self._habitable_spaces: set[str] = set()
@@ -219,7 +193,7 @@ class IFCEgressGraph:
             self._space_names[sguid] = name
             self._space_storeys[sguid] = storey
             space_centroids[sguid] = geo.get_centroid_or_none(space) if geo else None
-            if _is_habitable(name):
+            if self._habitable.includes(name):
                 self._habitable_spaces.add(sguid)
 
         # ── Step 2: door → spaces map (shared with garage-separation and the
@@ -282,17 +256,14 @@ class IFCEgressGraph:
 
 # ── Check 1: exit count ────────────────────────────────────────────────────────
 
-def check_exit_count(ifc_file, min_exits: int | None = None) -> dict:
+def check_exit_count(ifc_file, min_exits: int | None = None, reference: str = "") -> dict:
     """
     Count exterior doors per storey and flag floors with zero exits.
 
     Does NOT require IfcRelSpaceBoundary data.
 
-    ``min_exits`` comes from an explicit argument, else a BUILDING-CODE-PART9
-    rule for reference 9.9.4.1. If neither supplies one, the raw exit counts
-    are still returned (they are real data, independent of any threshold),
-    but ``results`` is empty -- there is no configured limit to verify them
-    against, so no PASS/FAIL verdict is fabricated.
+    Without ``min_exits`` the counts are still returned, because they are real
+    data, but ``results`` is empty: there is no limit to judge them by.
 
     Returns:
         {
@@ -302,14 +273,6 @@ def check_exit_count(ifc_file, min_exits: int | None = None) -> dict:
           warnings             : [str],
         }
     """
-    if min_exits is None:
-        return {
-            "total_exterior_doors": 0,
-            "exits_per_storey": {},
-            "results": [],
-            "warnings": ["No min_exits threshold supplied."],
-        }
-
     if ifc_file is None:
         return {
             "total_exterior_doors": 0,
@@ -342,7 +305,7 @@ def check_exit_count(ifc_file, min_exits: int | None = None) -> dict:
     else:
         for storey, count in sorted(exits_per_storey.items()):
             results.append({
-                "code_ref": "CODE 9.9.4.1",
+                "code_ref": reference,
                 "storey": storey,
                 "exit_count": count,
                 "required_min": min_exits,
@@ -368,18 +331,14 @@ def check_exit_count(ifc_file, min_exits: int | None = None) -> dict:
 def check_egress_travel_distance(
     egress_graph: IFCEgressGraph,
     max_distance_m: float | None = None,
+    reference: str = "",
 ) -> list[dict]:
     """
     Check travel distance from any habitable room to the nearest exit.
 
     Uses Dijkstra shortest-path on the space-connectivity graph.
 
-    ``max_distance_m`` comes from an explicit argument, else a
-    BUILDING-CODE-PART9 rule for reference 9.9.10.1. If neither supplies
-    one, this returns an empty list -- there is no configured limit to
-    measure spaces against, matching how this function already handles
-    every other unmet precondition below (no graph, no exits) rather than
-    fabricating a residential-default verdict.
+    Returns an empty list without ``max_distance_m``: there is no limit to judge by.
 
     Returns one result dict per habitable space.
     """
@@ -434,7 +393,7 @@ def check_egress_travel_distance(
         if best_dist is None:
             results.append({
                 "check": "egress_travel_distance",
-                "code_ref": "CODE 9.9.10.1",
+                "code_ref": reference,
                 "space_guid": sguid,
                 "space_name": name,
                 "storey_name": storey,
@@ -449,7 +408,7 @@ def check_egress_travel_distance(
             passes = best_dist <= required_max_m
             results.append({
                 "check": "egress_travel_distance",
-                "code_ref": "CODE 9.9.10.1",
+                "code_ref": reference,
                 "space_guid": sguid,
                 "space_name": name,
                 "storey_name": storey,

@@ -42,7 +42,6 @@ import logging
 from dataclasses import dataclass
 
 from bimguard_core._helpers.room_types import (
-    ROOM_TYPES,
     UNKNOWN_ROOM_TYPE,
     NameSuggestion,
     classify_room,
@@ -50,6 +49,8 @@ from bimguard_core._helpers.room_types import (
     name_mentions,
     suggest_name_correction,
 )
+
+from bimguard_core.contracts import RoomVocabulary
 
 from .ifc_spatial import (
     BOUNDARY_SOURCE_GEOMETRIC,
@@ -297,7 +298,8 @@ def _typo_message(group: dict) -> str:
 class RoomIndex:
     """Every ``IfcSpace`` in a model, identified and typed once."""
 
-    def __init__(self, ifc_file) -> None:
+    def __init__(self, ifc_file, vocabulary: RoomVocabulary | None = None) -> None:
+        self.types = (vocabulary or RoomVocabulary()).types
         self._rooms: dict[str, RoomInfo] = {}
         self._entities: dict[str, object] = {}
         try:
@@ -311,7 +313,7 @@ class RoomIndex:
             guid = getattr(space, "GlobalId", None)
             if not guid:
                 continue
-            types, source = classify_room(_space_text_candidates(space))
+            types, source = classify_room(_space_text_candidates(space), self.types)
             name = str(_display_name(space))
             self._rooms[guid] = RoomInfo(
                 guid=guid,
@@ -320,7 +322,7 @@ class RoomIndex:
                 type_source=source,
                 storey=_get_storey_name(space),
                 suggestion=(
-                    suggest_name_correction(name) if UNKNOWN_ROOM_TYPE in types else None
+                    suggest_name_correction(name, self.types) if UNKNOWN_ROOM_TYPE in types else None
                 ),
                 short_id=short_ids.get(guid, ""),
             )
@@ -402,7 +404,7 @@ class RoomIndex:
         cf = label.casefold()
         if key == "room_name_any_of":
             return any(cf in room.name.casefold() for room in self._rooms.values())
-        if cf in ROOM_TYPES:
+        if cf in self.types:
             return any(cf in room.types for room in self._rooms.values())
         return any(name_mentions(room.name, label) for room in self._rooms.values())
 
@@ -420,8 +422,8 @@ class RoomIndex:
             parts.append(f"Room names that look like misspellings of '{label}': {shown}.")
 
         # ...or the rule's own label may be.
-        if not likely and cf not in ROOM_TYPES:
-            near = [f"'{t}'" for t in closest_room_types(label)]
+        if not likely and cf not in self.types:
+            near = [f"'{t}'" for t in closest_room_types(label, self.types)]
             # Compared without regard to case, but reported as the model spells it.
             by_folded = {room.name.casefold(): room.name for room in self._rooms.values()}
             near += [
@@ -476,11 +478,12 @@ class ElementRoomLinker:
         ifc_file,
         geometry_extractor=None,
         room_index: RoomIndex | None = None,
+        vocabulary: RoomVocabulary | None = None,
     ) -> None:
         self._adjacency = adjacency
         self._ifc_file = ifc_file
         self._extractor = geometry_extractor
-        self.rooms = room_index if room_index is not None else RoomIndex(ifc_file)
+        self.rooms = room_index if room_index is not None else RoomIndex(ifc_file, vocabulary)
         self._cache: dict[str, ElementRoomLinks] = {}
         self._space_boxes: dict[str, dict | None] = {}
         self._space_elements: dict[str, dict[str, set[str]]] | None = None

@@ -6,6 +6,9 @@ distinguishes an internal space from a parking space, not a kitchen from a
 bathroom -- so the type has to be read from what authors actually type: the
 space's category property, its object type, its long name, its name.
 
+The words themselves are data. They come from a rule pack, because they depend on
+the language and the code, and this module only matches them.
+
 This module is deliberately pure Python with no IFC dependency, so the
 comparator (which never touches a model) and the reader can share one
 definition of the vocabulary and of the scope-predicate keys built on it.
@@ -52,44 +55,6 @@ ROOM_SCOPE_KEYS = frozenset(
     }
 )
 
-#: Canonical room type -> phrases that identify it. Matched as whole words (or
-#: whole consecutive words), so "den" does not match "garden". Plurals are
-#: handled by the matcher; keywords are written in the singular.
-ROOM_TYPE_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "bedroom": (
-        "bedroom", "bed room", "sleeping room", "nursery", "bunk room",
-        "guest room",
-    ),
-    "living": (
-        "living", "living room", "lounge", "family room", "great room",
-        "sitting room", "den", "recreation room", "rec room", "media room",
-    ),
-    "kitchen": ("kitchen", "kitchenette"),
-    "dining": ("dining", "dining room", "breakfast"),
-    "bathroom": ("bathroom", "bath", "ensuite", "en suite", "shower room"),
-    "toilet": (
-        "toilet", "wc", "w c", "lavatory", "water closet", "powder room",
-        "restroom", "washroom",
-    ),
-    "laundry": ("laundry", "laundry room"),
-    "utility": ("utility", "utility room"),
-    "storage": ("storage", "store", "store room", "storeroom", "pantry"),
-    "closet": ("closet", "walk in closet", "wardrobe", "dressing room"),
-    "corridor": ("corridor", "hallway", "hall", "passage", "passageway"),
-    "lobby": ("lobby", "foyer", "entry", "entrance", "vestibule"),
-    "stair": ("stair", "staircase", "stairwell"),
-    "office": ("office", "study", "home office"),
-    "garage": ("garage", "carport"),
-    "balcony": ("balcony", "terrace", "porch", "deck", "veranda", "patio"),
-    "mechanical": (
-        "mechanical", "electrical", "boiler", "plant", "riser", "shaft",
-    ),
-}
-
-#: The canonical room types, i.e. the labels a rule may use as a synonym-aware
-#: shorthand. Any other label a rule names is matched against room names.
-ROOM_TYPES = frozenset(ROOM_TYPE_KEYWORDS)
-
 #: Characters that separate two room types written as one name
 #: ("Kitchen/Dining", "Living & Dining", "Kitchen and Dining").
 _SEGMENT_SPLIT = re.compile(r"[/&+,;]|\band\b")
@@ -122,9 +87,6 @@ def _compile(keywords: Mapping[str, Iterable[str]]) -> list[tuple[str, tuple[str
     return compiled
 
 
-_COMPILED_DEFAULT = _compile(ROOM_TYPE_KEYWORDS)
-
-
 def _head_type(
     tokens: list[str], compiled: list[tuple[str, tuple[str, ...]]]
 ) -> str | None:
@@ -149,7 +111,7 @@ def _head_type(
 
 def classify_room_text(
     text: str | None,
-    keywords: Mapping[str, Iterable[str]] | None = None,
+    keywords: Mapping[str, Iterable[str]],
 ) -> list[str]:
     """Return the room types named by one piece of text, in order of appearance.
 
@@ -157,12 +119,11 @@ def classify_room_text(
     name with one head noun yields one. An empty list means nothing matched --
     callers decide whether that becomes ``UNKNOWN_ROOM_TYPE``.
 
-    ``keywords`` overrides the default vocabulary, for tests and for a future
-    per-project vocabulary.
+    ``keywords`` is the vocabulary: each room type with the phrases that name it.
     """
     if not text or not str(text).strip():
         return []
-    compiled = _compile(keywords) if keywords is not None else _COMPILED_DEFAULT
+    compiled = _compile(keywords)
     found: list[str] = []
     for segment in _SEGMENT_SPLIT.split(str(text).lower()):
         room_type = _head_type(_tokens(segment), compiled)
@@ -173,7 +134,7 @@ def classify_room_text(
 
 def classify_room(
     candidates: Iterable[tuple[str, str | None]],
-    keywords: Mapping[str, Iterable[str]] | None = None,
+    keywords: Mapping[str, Iterable[str]],
 ) -> tuple[list[str], str | None]:
     """Classify a room from several labelled text sources, best source first.
 
@@ -240,7 +201,7 @@ def _match_case(word: str, replacement: str) -> str:
 
 def suggest_name_correction(
     name: str | None,
-    keywords: Mapping[str, Iterable[str]] | None = None,
+    keywords: Mapping[str, Iterable[str]],
 ) -> NameSuggestion | None:
     """Suggest a corrected spelling for a room name the vocabulary cannot read.
 
@@ -251,10 +212,9 @@ def suggest_name_correction(
     """
     if not name or classify_room_text(name, keywords):
         return None
-    source = ROOM_TYPE_KEYWORDS if keywords is None else keywords
     single_words = {
         phrase: room_type
-        for room_type, phrases in source.items()
+        for room_type, phrases in keywords.items()
         for phrase in phrases
         if len(_tokens(phrase)) == 1 and " " not in phrase
     }
@@ -283,6 +243,6 @@ def suggest_name_correction(
     )
 
 
-def closest_room_types(label: str, limit: int = 3) -> list[str]:
+def closest_room_types(label: str, known: Iterable[str], limit: int = 3) -> list[str]:
     """Return the vocabulary room types nearest to ``label`` (for "did you mean")."""
-    return difflib.get_close_matches(str(label).casefold(), sorted(ROOM_TYPES), n=limit, cutoff=0.6)
+    return difflib.get_close_matches(str(label).casefold(), sorted(known), n=limit, cutoff=0.6)

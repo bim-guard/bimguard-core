@@ -7,14 +7,17 @@ Parses IfcRelSpaceBoundary to map every IfcSpace to the walls, doors and
 windows that bound it, and identifies party walls shared between two spaces.
 
 Two compliance checks are built on top of the adjacency map:
-    - check_daylight_ratios()     window area / floor area >= 1/10
-    - check_fire_separation()     party walls should have FireRating >= 45 min
+    - check_daylight_ratios()     window area / floor area
+    - check_fire_separation()     party-wall FireRating
 
 Both return lists of result dicts compatible with the Module 4 report format.
 """
 
 import logging
+from collections.abc import Mapping
 from typing import Any
+
+from bimguard_core.contracts import RoomGroup
 
 logger = logging.getLogger("bimguard.spatial")
 
@@ -678,16 +681,12 @@ def check_daylight_ratios(
     adjacency: IFCSpatialAdjacency,
     min_ratio: float | None = None,
     room_linker=None,
+    reference: str = "",
 ) -> list[dict]:
     """
     Evaluate daylight ratio: every habitable room should have window area >= min_ratio floor area.
 
-    ``min_ratio`` comes from an explicit argument, else a BUILDING-CODE-PART9
-    rule (9.7.2.3 / DaylightRatio / a ratio-unit 9.7.2.* rule). If neither
-    supplies one, this returns an empty list -- no configured ratio means
-    nothing to verify rooms against, matching how a missing boundary
-    precondition is already handled above rather than silently checking
-    against a residential-default ratio.
+    Returns an empty list without ``min_ratio``: there is no limit to judge by.
 
     A room's windows are placed by ``_place_windows``. A room that falls
     short while some of the model's windows remain unplaced is reported
@@ -739,7 +738,7 @@ def check_daylight_ratios(
         results.append(
             {
                 "check": "daylight_ratio",
-                "code_ref": "CODE 9.7.2",
+                "code_ref": reference,
                 "space_guid": space_guid,
                 "space_name": space_name,
                 "storey_name": storey_name or "—",
@@ -759,59 +758,19 @@ def check_daylight_ratios(
     return results
 
 
-#: Sleeping-room keywords -- the emergency-escape-and-rescue-opening
-#: requirement (residential codes' "egress window" clause, e.g. IRC R310 /
-#: NBC Part 9's window-egress provisions) applies specifically to bedrooms,
-#: not every habitable room: a living room or kitchen with no operable
-#: window of its own is not the same code violation a windowless bedroom is.
-_SLEEPING_ROOM_KW = frozenset([
-    "bedroom", "master bedroom", "guest room", "guest bedroom",
-    "bunk room", "nursery",
-])
-
-
-def _is_sleeping_room(name: str) -> bool:
-    """Pure name classifier -- no IFC access, unit-testable on its own."""
-    n = (name or "").lower()
-    return any(kw in n for kw in _SLEEPING_ROOM_KW)
-
-
-#: (width_fraction, height_fraction) of a window's own full glazed envelope
-#: that becomes the CLEAR OPENING once the sash is operated, keyed by
-#: ``IfcWindowPanelOperationEnum``. A side/top/bottom-hung or pivoting sash
-#: swings its whole leaf clear of the frame (minus hardware), so both
-#: dimensions shrink only slightly; a sliding sash only ever has ONE of its
-#: two dimensions open at a time -- the other sash permanently occupies the
-#: rest of that dimension -- so that dimension is cut roughly in half while
-#: the other stays near-full. FIXEDCASEMENT never opens at all.
-#:
-#: This is a documented v1 approximation (see compute_egress_clear_opening's
-#: docstring), not a true net-clear-opening measurement of the sash's own
-#: frame profile -- an operation type absent from this table, or absent
-#: from the model entirely, is left Undetermined rather than guessed.
-_OPERABLE_FRACTIONS: dict[str, tuple[float, float]] = {
-    "SIDEHUNGLEFTHAND": (0.90, 0.90),
-    "SIDEHUNGRIGHTHAND": (0.90, 0.90),
-    "TILTANDTURNLEFTHAND": (0.90, 0.90),
-    "TILTANDTURNRIGHTHAND": (0.90, 0.90),
-    "TOPHUNG": (0.90, 0.90),
-    "BOTTOMHUNG": (0.90, 0.90),
-    "PIVOTHORIZONTAL": (0.85, 0.85),
-    "PIVOTVERTICAL": (0.85, 0.85),
-    "REMOVABLECASEMENT": (0.95, 0.95),
-    "SLIDINGHORIZONTAL": (0.48, 0.90),
-    "SLIDINGVERTICAL": (0.90, 0.46),
-    "FIXEDCASEMENT": (0.0, 0.0),
-}
-
-
 def compute_egress_clear_opening(
-    operation_type: str | None, width_mm: float | None, height_mm: float | None
+    operation_type: str | None,
+    width_mm: float | None,
+    height_mm: float | None,
+    openings: Mapping[str, tuple[float, float]],
 ) -> dict:
     """Pure arithmetic layer: no IFC access, unit-testable with plain
     values -- mirrors the split ``ifc_stair.py`` uses for the same reason
     (the arithmetic that could produce a wrong verdict should be provable
     without a model).
+
+    ``openings`` gives, for each IFC operation type, the share of the width and
+    height that is clear when the window is open.
 
     Returns ``{"assessed": bool, "clear_width_mm", "clear_height_mm",
     "clear_area_m2", "reason"}``. ``assessed`` is False -- with a ``reason``
@@ -821,7 +780,7 @@ def compute_egress_clear_opening(
     if width_mm is None or height_mm is None:
         return {"assessed": False, "reason": "window geometry not resolvable"}
     op = (operation_type or "").strip().upper().replace(" ", "").replace("_", "")
-    fractions = _OPERABLE_FRACTIONS.get(op)
+    fractions = openings.get(op)
     if fractions is None:
         return {
             "assessed": False,
@@ -899,6 +858,9 @@ def check_egress_window_openings(
     min_clear_height_mm: float | None = None,
     max_sill_height_mm: float | None = None,
     room_linker=None,
+    sleeping: RoomGroup | None = None,
+    openings: Mapping[str, tuple[float, float]] | None = None,
+    reference: str = "",
 ) -> list[dict]:
     """
     Evaluate the emergency-escape-and-rescue-opening requirement: every
@@ -906,12 +868,8 @@ def check_egress_window_openings(
     opening (area/width/height) and a maximum sill height above its own
     floor.
 
-    Every threshold comes from an explicit argument, else a
-    BUILDING-CODE-PART9 rule keyed by property_name (EgressWindowClearArea,
-    EgressWindowClearWidth, EgressWindowClearHeight,
-    EgressWindowMaxSillHeight). With none configured and none supplied, this
-    returns an empty list -- consistent with every other check in this
-    module, never a hardcoded residential-default number.
+    ``sleeping`` says which rooms this applies to. Without it, or without any
+    limit, the result is empty: there is nothing to judge by.
 
     Returns one result dict per sleeping-room IfcSpace with boundary data,
     describing the BEST (largest clear-area) window found -- a room needs
@@ -926,7 +884,7 @@ def check_egress_window_openings(
     if not adjacency.has_boundaries:
         return []
 
-    if (
+    if sleeping is None or (
         min_clear_area_m2 is None
         and min_clear_width_mm is None
         and min_clear_height_mm is None
@@ -944,7 +902,7 @@ def check_egress_window_openings(
             or getattr(space, "Name", None)
             or space_guid
         )
-        if not _is_sleeping_room(space_name):
+        if not sleeping.includes(space_name):
             continue
         storey_name = _get_storey_name(space)
 
@@ -963,7 +921,7 @@ def check_egress_window_openings(
                 else None
             )
             operation_type = _resolve_window_operation_type(win)
-            opening = compute_egress_clear_opening(operation_type, width_mm, height_mm)
+            opening = compute_egress_clear_opening(operation_type, width_mm, height_mm, openings or {})
 
             candidates.append({
                 "name": win_name,
@@ -1002,7 +960,7 @@ def check_egress_window_openings(
 
         results.append({
             "check": "egress_window_opening",
-            "code_ref": "CODE 9.9 (emergency escape and rescue opening)",
+            "code_ref": reference,
             "space_guid": space_guid,
             "space_name": space_name,
             "storey_name": storey_name or "—",
@@ -1038,32 +996,15 @@ def _wall_by_guid(ifc_file, wall_guid: str):
     return element if element is not None and element.is_a("IfcWall") else None
 
 
-_GARAGE_KW = frozenset(["garage", "carport", "car port", "parking", "vehicle"])
-
-
-def _is_garage_space(space) -> bool:
-    """Check whether an IfcSpace represents a garage/carport by name."""
-    name = (
-        getattr(space, "LongName", None)
-        or getattr(space, "Name", None)
-        or ""
-    ).lower()
-    return any(kw in name for kw in _GARAGE_KW)
-
-
 def check_fire_separation(
     adjacency: IFCSpatialAdjacency,
     min_rating_min: float | None = None,
+    reference: str = "",
 ) -> list[dict]:
     """
     Evaluate party-wall fire separation against FireRating >= min_rating_min.
 
-    ``min_rating_min`` comes from an explicit argument, else a
-    BUILDING-CODE-PART9 rule for reference 9.10.9 on IfcWall. If neither
-    supplies one, this returns an empty list -- no configured minimum means
-    nothing to verify walls against, matching how a missing boundary
-    precondition is already handled above rather than silently checking
-    against a residential-default rating.
+    Returns an empty list without ``min_rating_min``: there is no limit to judge by.
 
     Returns one result dict per party wall found.
     Walls with no FireRating declared are flagged as missing data.
@@ -1108,7 +1049,7 @@ def check_fire_separation(
         results.append(
             {
                 "check": "fire_separation",
-                "code_ref": "CODE 9.10.9",
+                "code_ref": reference,
                 "wall_guid": wall_guid,
                 "wall_name": wall_name,
                 "adjacent_spaces": space_names,
@@ -1124,12 +1065,19 @@ def check_fire_separation(
     return results
 
 
-def check_garage_separation(adjacency: IFCSpatialAdjacency) -> dict:
+def check_garage_separation(
+    adjacency: IFCSpatialAdjacency,
+    *,
+    garages: RoomGroup | None = None,
+    min_wall_rating: float | None = None,
+    min_door_rating: float | None = None,
+    reference: str = "",
+) -> dict:
     """
     Evaluate fire separation between attached garage and dwelling.
 
-    Walls between garage and living space: FireRating ≥ 30 min.
-    Doors between garage and living space: FireRating ≥ 20 min.
+    ``garages`` says which rooms are garages. The two ratings are in minutes; an
+    element without a limit is not judged.
 
     Returns:
         {
@@ -1145,12 +1093,20 @@ def check_garage_separation(adjacency: IFCSpatialAdjacency) -> dict:
             "warnings": ["No IfcRelSpaceBoundary data — garage separation check skipped."],
         }
 
+    if garages is None or (min_wall_rating is None and min_door_rating is None):
+        return {
+            "garage_spaces_found": 0,
+            "results": [],
+            "warnings": ["No rule was found for garage separation -- check not evaluated."],
+        }
+
     # ── Identify garage spaces ────────────────────────────────────────────────
     garage_guids: set[str] = set()
     garage_names: dict[str, str] = {}
     for sguid, data in adjacency._space_data.items():
         space = data["space"]
-        if _is_garage_space(space):
+        label = getattr(space, "LongName", None) or getattr(space, "Name", None)
+        if garages.includes(label):
             garage_guids.add(sguid)
             garage_names[sguid] = (
                 getattr(space, "LongName", None)
@@ -1186,7 +1142,7 @@ def check_garage_separation(adjacency: IFCSpatialAdjacency) -> dict:
         )
 
     # ── Check walls ───────────────────────────────────────────────────────────
-    for wall_guid, space_guids in adjacency._wall_spaces.items():
+    for wall_guid, space_guids in adjacency._wall_spaces.items() if min_wall_rating is not None else ():
         garage_side = [g for g in space_guids if g in garage_guids]
         living_side = [g for g in space_guids if g not in garage_guids]
         if not garage_side or not living_side:
@@ -1199,25 +1155,25 @@ def check_garage_separation(adjacency: IFCSpatialAdjacency) -> dict:
         wall_name = getattr(wall, "Name", None) or wall_guid
         raw_rating, numeric_rating = _get_fire_rating(wall)
         missing = raw_rating is None
-        passes = not missing and numeric_rating is not None and numeric_rating >= 30
+        passes = not missing and numeric_rating is not None and numeric_rating >= min_wall_rating
 
         results.append({
             "check": "garage_separation",
-            "code_ref": "CODE 9.10.14.2",
+            "code_ref": reference,
             "element_type": "Wall",
             "element_name": wall_name,
             "garage_space": garage_names.get(garage_side[0], garage_side[0]),
             "adjacent_space": _space_label(living_side[0]),
             "fire_rating_raw": raw_rating,
             "fire_rating_min": numeric_rating,
-            "required_min": 30,
+            "required_min": min_wall_rating,
             "passes": passes,
             "missing_rating": missing,
             "severity": "mandatory",
         })
 
     # ── Check doors ───────────────────────────────────────────────────────────
-    for door_guid, space_guids in door_to_spaces.items():
+    for door_guid, space_guids in door_to_spaces.items() if min_door_rating is not None else ():
         garage_side = [g for g in space_guids if g in garage_guids]
         living_side = [g for g in space_guids if g not in garage_guids]
         if not garage_side or not living_side:
@@ -1233,18 +1189,18 @@ def check_garage_separation(adjacency: IFCSpatialAdjacency) -> dict:
         door_name = getattr(door_el, "Name", None) or door_guid
         raw_rating, numeric_rating = _get_fire_rating(door_el)
         missing = raw_rating is None
-        passes = not missing and numeric_rating is not None and numeric_rating >= 20
+        passes = not missing and numeric_rating is not None and numeric_rating >= min_door_rating
 
         results.append({
             "check": "garage_separation",
-            "code_ref": "CODE 9.10.14.2",
+            "code_ref": reference,
             "element_type": "Door",
             "element_name": door_name,
             "garage_space": garage_names.get(garage_side[0], garage_side[0]),
             "adjacent_space": _space_label(living_side[0]),
             "fire_rating_raw": raw_rating,
             "fire_rating_min": numeric_rating,
-            "required_min": 20,
+            "required_min": min_door_rating,
             "passes": passes,
             "missing_rating": missing,
             "severity": "mandatory",
@@ -1262,7 +1218,7 @@ def check_garage_separation(adjacency: IFCSpatialAdjacency) -> dict:
     if missing_count:
         warnings.append(
             f"{missing_count} garage-separation element(s) have no FireRating declared "
-            "(reference 9.10.14.2: walls >= 30 min, doors >= 20 min)."
+            f"({reference or 'applicable code rule'})."
         )
     if fail_count:
         warnings.append(

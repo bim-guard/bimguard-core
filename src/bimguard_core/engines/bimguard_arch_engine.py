@@ -15,7 +15,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from bimguard_core._helpers.logging import get_logger
 from bimguard_core.contracts import (
     CompiledRuleset,
     RuleEvaluationContext,
@@ -24,7 +23,8 @@ from bimguard_core.contracts import (
     RuleEvaluator,
 )
 
-logger = get_logger(__name__)
+_NO_RULES = CompiledRuleset(jurisdiction="", ruleset_id="")
+_WINDOW_LIMITS = ("clear_area_m2", "clear_width_mm", "clear_height_mm", "max_sill_height_mm")
 
 
 def _resolve_rules_arg(
@@ -47,91 +47,11 @@ class EgressAnalysisEngine(RuleEvaluator):
     def __init__(
         self,
         *,
-        rules_service: Any | None = None,
         rules: CompiledRuleset | None = None,
     ) -> None:
-        """Initialize with optional compiled ruleset or legacy rules_service."""
+        """``rules`` is used when a call to evaluate() brings none of its own."""
         self.rule_type = "ARCH-EGRESS-001"
-        self._rules_service = rules_service
         self._compiled_ruleset = rules
-
-    def _get_max_travel_distance(self, rules: CompiledRuleset | None = None) -> float | None:
-        """Resolve maximum permissible travel distance from CompiledRuleset or legacy rules_service."""
-        if rules is not None:
-            t = rules.get_threshold("egress.max_travel_distance")
-            return float(t.value) if t is not None else None
-        if self._rules_service is None:
-            return None
-        try:
-            for r in self._rules_service.list_by_ruleset("BUILDING-CODE-PART9"):
-                if "9.9.10.1" in str(r.get("reference") or ""):
-                    val = r.get("check_value")
-                    if val is not None:
-                        return float(val)
-        except Exception:
-            logger.exception("Could not resolve max travel distance threshold (ref 9.9.10.1)")
-        return None
-
-    def _get_min_exits_per_floor(self, rules: CompiledRuleset | None = None) -> int | None:
-        """Resolve minimum required exits per storey from CompiledRuleset or legacy rules_service."""
-        if rules is not None:
-            t = rules.get_threshold("egress.min_exits_per_floor")
-            return int(float(t.value)) if t is not None else None
-        if self._rules_service is None:
-            return None
-        try:
-            for r in self._rules_service.list_by_ruleset("BUILDING-CODE-PART9"):
-                if "9.9.4.1" in str(r.get("reference") or ""):
-                    val = r.get("check_value")
-                    if val is not None:
-                        return int(float(val))
-        except Exception:
-            logger.exception("Could not resolve min exits per floor threshold (ref 9.9.4.1)")
-        return None
-
-    def _get_egress_window_thresholds(
-        self, rules: CompiledRuleset | None = None
-    ) -> dict[str, float | None]:
-        """Resolve the four egress-window thresholds from CompiledRuleset or legacy rules_service."""
-        thresholds: dict[str, float | None] = {
-            "clear_area_m2": None,
-            "clear_width_mm": None,
-            "clear_height_mm": None,
-            "max_sill_height_mm": None,
-        }
-        if rules is not None:
-            semantic_map = {
-                "clear_area_m2": "egress.window.clear_area_m2",
-                "clear_width_mm": "egress.window.clear_width_mm",
-                "clear_height_mm": "egress.window.clear_height_mm",
-                "max_sill_height_mm": "egress.window.max_sill_height_mm",
-            }
-            for field_key, sem_key in semantic_map.items():
-                t = rules.get_threshold(sem_key)
-                if t is not None:
-                    thresholds[field_key] = float(t.value)
-            return thresholds
-
-        if self._rules_service is None:
-            return thresholds
-
-        prop_map = {
-            "EgressWindowClearArea": "clear_area_m2",
-            "EgressWindowClearWidth": "clear_width_mm",
-            "EgressWindowClearHeight": "clear_height_mm",
-            "EgressWindowMaxSillHeight": "max_sill_height_mm",
-        }
-        try:
-            for r in self._rules_service.list_by_ruleset("BUILDING-CODE-PART9"):
-                key = prop_map.get(str(r.get("property_name") or ""))
-                if key is None or thresholds[key] is not None:
-                    continue
-                val = r.get("check_value")
-                if val is not None:
-                    thresholds[key] = float(val)
-        except Exception:
-            logger.exception("Could not resolve egress window thresholds")
-        return thresholds
 
     def _evaluate_egress_window(
         self,
@@ -143,7 +63,9 @@ class EgressAnalysisEngine(RuleEvaluator):
         rules: CompiledRuleset | None = None,
     ) -> RuleEvaluationResult:
         """Evaluate one sleeping room's emergency-escape-and-rescue-opening record."""
-        thresholds = self._get_egress_window_thresholds(rules)
+        rules = rules or _NO_RULES
+        thresholds = {name: rules.value(f"egress.window.{name}") for name in _WINDOW_LIMITS}
+        reference = next((ref for name in _WINDOW_LIMITS if (ref := rules.reference(f"egress.window.{name}"))), "")
         best = data.get("best_window")
         window_count = int(data.get("window_count") or 0)
 
@@ -161,7 +83,7 @@ class EgressAnalysisEngine(RuleEvaluator):
                     "best_window": best,
                     "thresholds": thresholds,
                     "passes": None,
-                    "code_reference": "CODE 9.9 (emergency escape and rescue opening)",
+                    "code_reference": reference,
                 },
                 status="NOT_ASSESSED",
                 element_id=guid,
@@ -229,7 +151,7 @@ class EgressAnalysisEngine(RuleEvaluator):
                 "thresholds": thresholds,
                 "checks": checks,
                 "passes": passes,
-                "code_reference": "CODE 9.9 (emergency escape and rescue opening)",
+                "code_reference": reference,
             },
             status=status,
             element_id=guid,
@@ -245,9 +167,9 @@ class EgressAnalysisEngine(RuleEvaluator):
     ) -> RuleEvaluationResult:
         """Evaluate an egress check candidate (space or storey record) against building code limits."""
         data = element if isinstance(element, dict) else getattr(element, "__dict__", {})
-        resolved_rules = _resolve_rules_arg(rules, context, self._compiled_ruleset)
-        max_dist = self._get_max_travel_distance(resolved_rules)
-        min_exits = self._get_min_exits_per_floor(resolved_rules)
+        resolved_rules = _resolve_rules_arg(rules, context, self._compiled_ruleset) or _NO_RULES
+        max_dist = resolved_rules.value("egress.max_travel_distance")
+        min_exits = resolved_rules.value("egress.min_exits_per_floor")
 
         guid = str(data.get("space_guid") or data.get("guid") or data.get("id") or "UNKNOWN")
         space_name = str(data.get("space_name") or data.get("name") or "Unnamed Space")
@@ -274,7 +196,7 @@ class EgressAnalysisEngine(RuleEvaluator):
                         "exit_count": count,
                         "required_min": None,
                         "passes": None,
-                        "code_reference": "CODE 9.9.4.1",
+                        "code_reference": resolved_rules.reference("egress.min_exits_per_floor"),
                     },
                     status="NOT_ASSESSED",
                     element_id=guid,
@@ -294,7 +216,7 @@ class EgressAnalysisEngine(RuleEvaluator):
                     "exit_count": count,
                     "required_min": min_exits,
                     "passes": passes,
-                    "code_reference": "CODE 9.9.4.1",
+                    "code_reference": resolved_rules.reference("egress.min_exits_per_floor"),
                 },
                 status=status,
                 element_id=guid,
@@ -320,7 +242,7 @@ class EgressAnalysisEngine(RuleEvaluator):
                     "nearest_exit": data.get("nearest_exit"),
                     "no_path": no_path,
                     "passes": None,
-                    "code_reference": "CODE 9.9.10.1",
+                    "code_reference": resolved_rules.reference("egress.max_travel_distance"),
                 },
                 status="NOT_ASSESSED",
                 element_id=guid,
@@ -359,7 +281,7 @@ class EgressAnalysisEngine(RuleEvaluator):
                 "nearest_exit": data.get("nearest_exit"),
                 "no_path": no_path,
                 "passes": passes,
-                "code_reference": "CODE 9.9.10.1",
+                "code_reference": resolved_rules.reference("egress.max_travel_distance"),
             },
             status=status,
             element_id=guid,
@@ -373,54 +295,11 @@ class SpatialDaylightEngine(RuleEvaluator):
     def __init__(
         self,
         *,
-        rules_service: Any | None = None,
         rules: CompiledRuleset | None = None,
     ) -> None:
-        """Initialize with optional compiled ruleset or legacy rules_service."""
+        """``rules`` is used when a call to evaluate() brings none of its own."""
         self.rule_type = "ARCH-SPATIAL-001"
-        self._rules_service = rules_service
         self._compiled_ruleset = rules
-
-    def _get_min_daylight_ratio(self, rules: CompiledRuleset | None = None) -> float | None:
-        """Resolve minimum daylight ratio from CompiledRuleset or legacy rules_service."""
-        if rules is not None:
-            t = rules.get_threshold("spatial.min_daylight_ratio")
-            if t is not None and 0.0 < float(t.value) <= 1.0:
-                return float(t.value)
-            return None
-        if self._rules_service is None:
-            return None
-        try:
-            for r in self._rules_service.list_by_ruleset("BUILDING-CODE-PART9"):
-                ref = str(r.get("reference") or "")
-                prop = str(r.get("property_name") or "")
-                unit = str(r.get("unit") or "").lower()
-                if "9.7.2.3" in ref or prop == "DaylightRatio" or (unit == "ratio" and "9.7.2" in ref):
-                    val = r.get("check_value")
-                    if val is not None and 0.0 < float(val) <= 1.0:
-                        return float(val)
-        except Exception:
-            logger.exception("Could not resolve min daylight ratio threshold (ref 9.7.2.3)")
-        return None
-
-    def _get_min_fire_rating(self, rules: CompiledRuleset | None = None) -> float | None:
-        """Resolve party-wall fire separation rating from CompiledRuleset or legacy rules_service."""
-        if rules is not None:
-            t = rules.get_threshold("spatial.min_fire_rating")
-            if t is not None and float(t.value) > 1.0:
-                return float(t.value)
-            return None
-        if self._rules_service is None:
-            return None
-        try:
-            for r in self._rules_service.list_by_ruleset("BUILDING-CODE-PART9"):
-                if "9.10.9" in str(r.get("reference") or "") and str(r.get("target_ifc_class") or "") == "IfcWall":
-                    val = r.get("check_value")
-                    if val is not None and float(val) > 1.0:
-                        return float(val)
-        except Exception:
-            logger.exception("Could not resolve min fire separation rating threshold (ref 9.10.9)")
-        return None
 
     def evaluate(
         self,
@@ -431,9 +310,9 @@ class SpatialDaylightEngine(RuleEvaluator):
     ) -> RuleEvaluationResult:
         """Evaluate a spatial daylight or party-wall record against building code limits."""
         data = element if isinstance(element, dict) else getattr(element, "__dict__", {})
-        resolved_rules = _resolve_rules_arg(rules, context, self._compiled_ruleset)
-        min_ratio = self._get_min_daylight_ratio(resolved_rules)
-        min_fire = self._get_min_fire_rating(resolved_rules)
+        resolved_rules = _resolve_rules_arg(rules, context, self._compiled_ruleset) or _NO_RULES
+        min_ratio = resolved_rules.value("spatial.min_daylight_ratio")
+        min_fire = resolved_rules.value("spatial.min_fire_rating")
 
         guid = str(data.get("space_guid") or data.get("wall_guid") or data.get("guid") or "UNKNOWN")
 
@@ -475,7 +354,7 @@ class SpatialDaylightEngine(RuleEvaluator):
                     "required_min": min_fire,
                     "missing_rating": missing,
                     "passes": passes,
-                    "code_reference": "CODE 9.10.9",
+                    "code_reference": resolved_rules.reference("spatial.min_fire_rating"),
                 },
                 status=status,
                 element_id=guid,
@@ -530,7 +409,7 @@ class SpatialDaylightEngine(RuleEvaluator):
                 "daylight_ratio": round(ratio, 4),
                 "required_ratio": min_ratio,
                 "passes": passes,
-                "code_reference": "CODE 9.7.2",
+                "code_reference": resolved_rules.reference("spatial.min_daylight_ratio"),
             },
             status=status,
             element_id=guid,

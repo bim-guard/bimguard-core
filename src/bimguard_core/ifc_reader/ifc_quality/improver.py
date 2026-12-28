@@ -1,7 +1,7 @@
 """
 ifc_quality/improver.py
 ------------------------
-Adds missing GUIDs, names, and default property sets to low-quality IFC files.
+Adds missing GUIDs and names to low-quality IFC files.
 
 Usage:
     from bimguard_core.ifc_reader.ifc_quality.improver import improve_ifc_file
@@ -21,57 +21,21 @@ try:
 except ImportError:
     _IFC_AVAILABLE = False
 
-_DEFAULT_PSETS: dict = {
-    "IfcWall": {
-        "Pset_WallCommon": {
-            "LoadBearing": False,
-            "FireRating": "0",
-            "AcousticRating": "0dB",
-            "Thickness": 0.15,
-        }
-    },
-    "IfcDoor": {
-        "Pset_DoorCommon": {
-            "FireRating": "0",
-            "SmokeStop": False,
-            "IsExternal": False,
-            "Acoustic": "0dB",
-        }
-    },
-    "IfcWindow": {
-        "Pset_WindowCommon": {
-            "FireRating": "0",
-            "IsExternal": False,
-            "Acoustic": "0dB",
-            "ThermalTransmittance": 3.0,
-        }
-    },
-    "IfcSpace": {
-        "Pset_SpaceCommon": {
-            "GrossFloorArea": 0.0,
-            "NetFloorArea": 0.0,
-            "OccupancyType": "Unknown",
-        }
-    },
-    "IfcSlab": {
-        "Pset_SlabCommon": {
-            "FireRating": "0",
-            "AcousticRating": "0dB",
-            "Thickness": 0.25,
-        }
-    },
-    "IfcRoof": {"Pset_RoofCommon": {"FireRating": "0", "PitchAngle": 0.0}},
-}
-
 
 class IFCImprover:
-    """Enhance IFC file quality by adding missing GUIDs, names, and properties."""
+    """Repair an IFC file by adding missing GUIDs and names.
 
-    def __init__(self, input_filepath: str):
+    It invents no property values. A made-up fire rating would turn "the model
+    does not say" into an answer. Pass ``default_psets`` to add your own, as
+    ``{ifc_class: {property set: {property: value}}}``.
+    """
+
+    def __init__(self, input_filepath: str, default_psets: dict | None = None):
         if not _IFC_AVAILABLE:
             raise ImportError("ifcopenshell is not installed")
         self.input_path = input_filepath
         self.ifc = ifcopenshell.open(input_filepath)
+        self._default_psets = default_psets or {}
         self._log: list[str] = []
 
     def improve_all(self) -> Dict:
@@ -113,14 +77,14 @@ class IFCImprover:
         added = 0
         for el in self._iter_entities():
             t = el.is_a()
-            if t not in _DEFAULT_PSETS:
+            if t not in self._default_psets:
                 continue
             try:
                 psets = get_psets(el, psets_only=False)
             except Exception:
                 psets = {}
             if not psets:
-                for ps_name, props in _DEFAULT_PSETS[t].items():
+                for ps_name, props in self._default_psets[t].items():
                     try:
                         pset = run("pset.new_pset", self.ifc, ifc_class=t, name=ps_name)
                         run("pset.edit_pset", self.ifc, pset=pset, properties=props)
@@ -163,10 +127,12 @@ class IFCImprover:
             return []
 
 
-def improve_ifc_file(input_path: str, output_path: str | None = None) -> Dict:
+def improve_ifc_file(
+    input_path: str, output_path: str | None = None, default_psets: dict | None = None
+) -> Dict:
     if output_path is None:
         output_path = input_path.replace(".ifc", "_improved.ifc")
-    improver = IFCImprover(input_path)
+    improver = IFCImprover(input_path, default_psets)
     summary = improver.improve_all()
     improver.save(output_path)
     return summary

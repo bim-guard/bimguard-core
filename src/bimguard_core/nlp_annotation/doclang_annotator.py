@@ -37,10 +37,6 @@ from .deontic_extractor import DeonticExtractor
 from .dependency_mapper import DependencyMapper
 from .dimension_extractor import DimensionExtractor
 
-try:
-    from .ifc_mapping import CODE_TO_IFC_MAP
-except ImportError:
-    CODE_TO_IFC_MAP = {}
 
 DOCLANG_NS = "https://www.doclang.ai/ns/v0"
 _HEADING_NUM_PATTERN = re.compile(r"^(\d+(?:\.\d+)*)(?:[.)\s]+(.*))?$")
@@ -174,7 +170,7 @@ class DocLangAnnotator:
         self._crossref = CrossRefResolver()
         self._dependency = DependencyMapper()
         self._dimension = DimensionExtractor()
-        self._ifc_map = code_to_ifc_map if code_to_ifc_map is not None else CODE_TO_IFC_MAP
+        self._ifc_map = code_to_ifc_map or {}
 
     # ── Text Extraction & Parsing ─────────────────────────────────────────────
 

@@ -38,6 +38,8 @@ from pathlib import Path
 from bimguard_core._helpers.logging import get_logger
 from bimguard_core._helpers.room_types import ROOM_SCOPE_KEYS
 from bimguard_core._helpers.rule_reliability import strip_property_namespace
+from bimguard_core.contracts import CompiledRuleset
+from bimguard_core.rulesets import LIMITS
 
 logger = get_logger(__name__)
 
@@ -586,9 +588,18 @@ def _property_key(name) -> str:
 
 
 class IFCReader:
-    """Full IFC reader for Module 2 compliance extraction."""
+    """Reads an IFC model and measures what a ruleset asks about.
 
-    def __init__(self, file_path: Path | str | None = None):
+    The ruleset supplies every limit and room word. Without one the reader still
+    extracts data, but the checks that need a limit report that no rule was found.
+    """
+
+    #: Also the ruleset of a reader created without calling __init__.
+    ruleset = CompiledRuleset(jurisdiction="", ruleset_id="")
+
+    def __init__(self, file_path: Path | str | None = None, ruleset: CompiledRuleset | None = None):
+        if ruleset is not None:
+            self.ruleset = ruleset
         self.file_path = Path(file_path) if file_path else None
         self.ifc_file = None
         self.quality_report: dict = {}
@@ -689,6 +700,7 @@ class IFCReader:
                     self.spatial_adjacency,
                     self.ifc_file,
                     self.geometry_extractor,
+                    vocabulary=self.ruleset.rooms,
                 ),
             )
             # Room names are left exactly as the model's author wrote them; a
@@ -699,7 +711,9 @@ class IFCReader:
             self.egress_graph = _timed(
                 "egress-graph",
                 lambda: IFCEgressGraph(
-                    self.spatial_adjacency, geometry_extractor=self.geometry_extractor
+                    self.spatial_adjacency,
+                    geometry_extractor=self.geometry_extractor,
+                    habitable=self.ruleset.rooms.groups.get("habitable"),
                 ).build(),
             )
         logger.info(
@@ -2153,6 +2167,8 @@ class IFCReader:
                     # Notes about the rule's own room scope (a room it names that
                     # the model does not have), for the user to act on.
                     "scope_warnings": scope_warnings,
+                    # Labels the comparator may treat as room types, not names.
+                    "known_room_types": sorted(self.ruleset.rooms.types),
                     "elements": element_results,
                 }
             )
@@ -2226,151 +2242,10 @@ class IFCReader:
             pass
         return 1.0
 
-    # ── Rule message context (DB-backed with safe fallbacks) ────────────────
-
-    @staticmethod
-    def _as_float(value) -> float | None:
-        """Best-effort conversion of rule values to float."""
-        if isinstance(value, (int, float)):
-            return float(value)
-        if value is None:
-            return None
-        try:
-            decoded = json.loads(str(value))
-        except (json.JSONDecodeError, TypeError, ValueError):
-            decoded = value
-        if isinstance(decoded, (int, float)):
-            return float(decoded)
-        try:
-            return float(str(decoded).strip())
-        except (TypeError, ValueError):
-            return None
-
-    def _get_code_warning_context(self, rules: list[dict] | None = None) -> dict:
-        """Return DB-backed references/limits used in Tier 2/3 warning text.
-
-        Numeric thresholds (daylight_ratio, fire_min, travel_max) stay None
-        when no matching BUILDING-CODE-PART9 rule exists -- callers must
-        treat None as "no threshold configured" and skip the corresponding
-        check rather than substitute a hardcoded number. Text labels/units
-        keep generic placeholders since they only affect wording, never a
-        pass/fail verdict.
-        """
-        context = {
-            "daylight_ref": "applicable code rule",
-            "daylight_ratio": None,
-            "fire_exists_ref": "applicable code rule",
-            "fire_ref": "applicable code rule",
-            "fire_min": None,
-            "fire_unit": "min",
-            "travel_ref": "applicable code rule",
-            "travel_max": None,
-            "travel_unit": "m",
-            "egress_window_ref": "applicable code rule",
-            "egress_window_clear_area_m2": None,
-            "egress_window_clear_width_mm": None,
-            "egress_window_clear_height_mm": None,
-            "egress_window_max_sill_mm": None,
-        }
-
-        if not rules:
-            return context
-
-        def _matches(row: dict, token: str) -> bool:
-            return token in str(row.get("reference") or "")
-
-        def _best_fire_numeric() -> dict | None:
-            for row in rules:
-                if not _matches(row, "9.10.9"):
-                    continue
-                if str(row.get("target_ifc_class") or "") != "IfcWall":
-                    continue
-                if str(row.get("property_name") or "") not in (
-                    "FireRating",
-                    "FireResistanceRating",
-                    "FireResistance",
-                    "REI",
-                    "FRR",
-                ):
-                    continue
-                if str(row.get("operator") or "") != ">=":
-                    continue
-                check = self._as_float(row.get("check_value"))
-                if check is None:
-                    continue
-                return row
-            return None
-
-        def _best_fire_exists() -> dict | None:
-            for row in rules:
-                if not _matches(row, "9.10.9"):
-                    continue
-                if str(row.get("target_ifc_class") or "") != "IfcWall":
-                    continue
-                if str(row.get("property_name") or "") != "FireRating":
-                    continue
-                if str(row.get("operator") or "") != "exists":
-                    continue
-                return row
-            return None
-
-        fire_rule = _best_fire_numeric()
-        if fire_rule is not None:
-            context["fire_ref"] = str(fire_rule.get("reference") or context["fire_ref"])
-            fire_min = self._as_float(fire_rule.get("check_value"))
-            if fire_min is not None:
-                context["fire_min"] = fire_min
-            unit = str(fire_rule.get("unit") or "").strip()
-            if unit:
-                context["fire_unit"] = unit
-
-        fire_exists_rule = _best_fire_exists()
-        if fire_exists_rule is not None:
-            context["fire_exists_ref"] = str(
-                fire_exists_rule.get("reference") or context["fire_exists_ref"]
-            )
-
-        for row in rules:
-            if not _matches(row, "9.9.10.1"):
-                continue
-            check = self._as_float(row.get("check_value"))
-            if check is None:
-                continue
-            context["travel_ref"] = str(row.get("reference") or context["travel_ref"])
-            context["travel_max"] = check
-            unit = str(row.get("unit") or "").strip()
-            if unit:
-                context["travel_unit"] = unit
-            break
-
-        for row in rules:
-            if not _matches(row, "9.7.2"):
-                continue
-            context["daylight_ref"] = str(row.get("reference") or context["daylight_ref"])
-            ratio_val = self._as_float(row.get("check_value"))
-            unit = str(row.get("unit") or "").strip().lower()
-            if ratio_val and unit == "ratio" and 0.0 < ratio_val <= 1.0:
-                context["daylight_ratio"] = ratio_val
-                break
-
-        _EGRESS_WINDOW_PROP_MAP = {
-            "EgressWindowClearArea": "egress_window_clear_area_m2",
-            "EgressWindowClearWidth": "egress_window_clear_width_mm",
-            "EgressWindowClearHeight": "egress_window_clear_height_mm",
-            "EgressWindowMaxSillHeight": "egress_window_max_sill_mm",
-        }
-        for row in rules:
-            prop = str(row.get("property_name") or "")
-            context_key = _EGRESS_WINDOW_PROP_MAP.get(prop)
-            if context_key is None or context[context_key] is not None:
-                continue
-            val = self._as_float(row.get("check_value"))
-            if val is None:
-                continue
-            context[context_key] = val
-            context["egress_window_ref"] = str(row.get("reference") or context["egress_window_ref"])
-
-        return context
+    def _reference(self, *limits: str) -> str:
+        """Where the first of these limits comes from, for messages and results."""
+        found = (self.ruleset.reference(limit) for limit in limits)
+        return next((reference for reference in found if reference), "")
 
     # ── Building-level summary (no geometry required) ─────────────────────────
 
@@ -2681,32 +2556,38 @@ class IFCReader:
                 "fire separation checks."
             )
 
-        rule_ctx = self._get_code_warning_context()
-
-        daylight_ref = str(rule_ctx.get("daylight_ref") or "applicable code rule")
-        daylight_ratio = self._as_float(rule_ctx.get("daylight_ratio"))
-
-        fire_exists_ref = str(
-            rule_ctx.get("fire_exists_ref") or "applicable code rule"
-        )
-        fire_ref = str(rule_ctx.get("fire_ref") or "applicable code rule")
-        fire_min = self._as_float(rule_ctx.get("fire_min"))
-        fire_unit = str(rule_ctx.get("fire_unit") or "min")
+        limit, rooms = self.ruleset.value, self.ruleset.rooms.groups
+        daylight_ratio, fire_min = limit("spatial.min_daylight_ratio"), limit("spatial.min_fire_rating")
+        window_limits = {
+            "min_clear_area_m2": limit("egress.window.clear_area_m2"),
+            "min_clear_width_mm": limit("egress.window.clear_width_mm"),
+            "min_clear_height_mm": limit("egress.window.clear_height_mm"),
+            "max_sill_height_mm": limit("egress.window.max_sill_height_mm"),
+        }
+        window_ref = self._reference(*(key for key in LIMITS if key.startswith("egress.window.")))
+        daylight_ref = self._reference("spatial.min_daylight_ratio")
+        fire_ref = self._reference("spatial.min_fire_rating")
 
         daylight = check_daylight_ratios(
-            adj, min_ratio=daylight_ratio, room_linker=self.room_linker
+            adj, min_ratio=daylight_ratio, room_linker=self.room_linker, reference=daylight_ref
         )
-        fire_sep = check_fire_separation(adj, min_rating_min=fire_min)
-        garage_sep = check_garage_separation(adj)
+        fire_sep = check_fire_separation(adj, min_rating_min=fire_min, reference=fire_ref)
+        garage_sep = check_garage_separation(
+            adj,
+            garages=rooms.get("garage"),
+            min_wall_rating=limit("garage.min_wall_fire_rating"),
+            min_door_rating=limit("garage.min_door_fire_rating"),
+            reference=self._reference("garage.min_wall_fire_rating", "garage.min_door_fire_rating"),
+        )
         space_connection = check_door_space_connection(adj, self.ifc_file)
         egress_windows = check_egress_window_openings(
             adj,
             geometry_extractor=self.geometry_extractor,
-            min_clear_area_m2=self._as_float(rule_ctx.get("egress_window_clear_area_m2")),
-            min_clear_width_mm=self._as_float(rule_ctx.get("egress_window_clear_width_mm")),
-            min_clear_height_mm=self._as_float(rule_ctx.get("egress_window_clear_height_mm")),
-            max_sill_height_mm=self._as_float(rule_ctx.get("egress_window_max_sill_mm")),
             room_linker=self.room_linker,
+            sleeping=rooms.get("sleeping"),
+            openings=self.ruleset.window_openings,
+            reference=window_ref,
+            **window_limits,
         )
 
         if daylight_ratio is None:
@@ -2740,21 +2621,15 @@ class IFCReader:
             if fire_missing:
                 warnings.append(
                     f"{fire_missing} party wall(s) have no FireRating declared "
-                    f"({fire_exists_ref}; {fire_ref} requires >= {fire_min_label} {fire_unit})."
+                    f"({fire_ref} requires >= {fire_min_label} min)."
                 )
             if fire_fails and not fire_missing:
                 warnings.append(
                     f"{fire_fails} party wall(s) have FireRating below "
-                    f"{fire_min_label} {fire_unit} ({fire_ref})."
+                    f"{fire_min_label} min ({fire_ref})."
                 )
 
-        if not any(
-            rule_ctx.get(k) is not None
-            for k in (
-                "egress_window_clear_area_m2", "egress_window_clear_width_mm",
-                "egress_window_clear_height_mm", "egress_window_max_sill_mm",
-            )
-        ):
+        if rooms.get("sleeping") is None or not any(v is not None for v in window_limits.values()):
             warnings.append(
                 "No rule was found for the emergency escape and rescue window "
                 "opening -- egress-window check not evaluated."
@@ -2765,7 +2640,7 @@ class IFCReader:
                 warnings.append(
                     f"{egress_window_fails} sleeping room(s) do not have a "
                     f"compliant emergency escape and rescue window opening "
-                    f"({rule_ctx.get('egress_window_ref')})."
+                    f"({window_ref})."
                 )
 
         return {
@@ -2795,14 +2670,17 @@ class IFCReader:
             }
         """
         warnings: list[str] = []
-        rule_ctx = self._get_code_warning_context()
-        travel_ref = str(rule_ctx.get("travel_ref") or "applicable code rule")
-        travel_max = self._as_float(rule_ctx.get("travel_max"))
-        travel_unit = str(rule_ctx.get("travel_unit") or "m")
+        travel_ref = self._reference("egress.max_travel_distance")
+        travel_max = self.ruleset.value("egress.max_travel_distance")
+        min_exits = self.ruleset.value("egress.min_exits_per_floor")
 
         # Exit count always runs (doesn't need boundary data)
         if self.ifc_file and _EGRESS_AVAILABLE:
-            exit_count = check_exit_count(self.ifc_file)
+            exit_count = check_exit_count(
+                self.ifc_file,
+                min_exits=None if min_exits is None else int(min_exits),
+                reference=self._reference("egress.min_exits_per_floor"),
+            )
         else:
             exit_count = {
                 "total_exterior_doors": 0,
@@ -2816,7 +2694,7 @@ class IFCReader:
         has_graph = self.egress_graph is not None and self.egress_graph.graph is not None
         if has_graph and _EGRESS_AVAILABLE:
             travel_distance = check_egress_travel_distance(
-                self.egress_graph, max_distance_m=travel_max
+                self.egress_graph, max_distance_m=travel_max, reference=travel_ref
             )
             if not self.egress_graph._exit_spaces:
                 warnings.append(
@@ -2843,7 +2721,7 @@ class IFCReader:
             if td_fails:
                 warnings.append(
                     f"{td_fails} habitable space(s) exceed the {travel_ref} "
-                    f"maximum travel distance of {travel_max_label} {travel_unit}."
+                    f"maximum travel distance of {travel_max_label} m."
                 )
 
         return {
