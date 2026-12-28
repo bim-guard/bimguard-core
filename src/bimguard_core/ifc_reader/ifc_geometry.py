@@ -449,12 +449,7 @@ class IFCGeometryExtractor:
     # ── VOLUME AND AREA ───────────────────────────────────────────────────────
 
     def get_volume_m3(self, element) -> float | None:
-        """
-        Exact element volume in m³ via ifcopenshell.util.shape.get_volume().
-
-        get_volume() returns value in mesher-unit³ (SI metres unless the
-        model declares no length unit); scale to mm³ then convert to m³.
-        """
+        """Return the volume of an element in cubic metres."""
         shape = self._get_shape(element)
         if shape is None:
             return None
@@ -607,7 +602,7 @@ class IFCGeometryExtractor:
             return None
         return self.get_centroid(element)
 
-    # ── PROXIMITY / SEPARATION ────────────────────────────────────────────────
+    # ── DISTANCES ─────────────────────────────────────────────────────────────
 
     def _get_mesh_mm(self, element) -> tuple:
         """Return an element's ``(vertices, triangles)`` in mm, or ``(None, None)``."""
