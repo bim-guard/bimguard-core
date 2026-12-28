@@ -67,10 +67,19 @@ try:
 except ImportError:
     _IFC_AVAILABLE = False
 
-try:
-    from .ifc_penetrations import resolve_hosts, resolve_openings
-except ImportError:  # pragma: no cover - penetrations module is a sibling
-    resolve_hosts = resolve_openings = None
+
+def _opening_and_host(element) -> tuple:
+    """Return the opening a door/window fills and the element it is cut from.
+
+    Either is None when the model does not say.
+    """
+    if not _IFC_AVAILABLE:
+        return None, None
+    opening = ifcopenshell.util.element.get_filled_void(element)
+    if opening is None:
+        return None, None
+    return opening, ifcopenshell.util.element.get_voided_element(opening)
+
 
 # ── Link provenance ───────────────────────────────────────────────────────────
 
@@ -586,27 +595,20 @@ class ElementRoomLinker:
         rooms it never touches. The candidates are therefore narrowed to those
         whose bounding box the element is actually near.
         """
-        if resolve_hosts is None or self._adjacency is None:
+        if self._adjacency is None:
             return ()
-        try:
-            hosts = resolve_hosts(element)
-        except Exception:
+        _, host = _opening_and_host(element)
+        host_guid = getattr(host, "GlobalId", None)
+        if not host_guid:
             return ()
-        for host in hosts:
-            host_guid = getattr(host, "GlobalId", None)
-            if not host_guid:
-                continue
-            candidates = [
-                g
-                for g, src in self._adjacency.get_element_spaces(host_guid).items()
-                if src == BOUNDARY_SOURCE_MODEL and g in self.rooms
-            ]
-            if not candidates:
-                continue
-            narrowed = self._narrow_by_proximity(element, candidates)
-            if narrowed:
-                return self._rooms_for(narrowed)
-        return ()
+        candidates = [
+            g
+            for g, src in self._adjacency.get_element_spaces(host_guid).items()
+            if src == BOUNDARY_SOURCE_MODEL and g in self.rooms
+        ]
+        if not candidates:
+            return ()
+        return self._rooms_for(self._narrow_by_proximity(element, candidates))
 
     def _lining_rooms(self, element) -> tuple[RoomInfo, ...]:
         """Rooms a door/window opens onto through the finish layer on its host.
@@ -627,66 +629,52 @@ class ElementRoomLinker:
         tessellate on a Revit export; their openings ~1.5 ms.
         """
         extractor = self._extractor
-        if resolve_hosts is None or self._adjacency is None or extractor is None:
+        if self._adjacency is None or extractor is None:
             return ()
         if not all(
             hasattr(extractor, name)
             for name in ("calculate_shortest_distance", "get_centroid_or_none", "distance_from_point_mm")
         ):
             return ()
-        try:
-            openings = resolve_openings(element)
-            hosts = resolve_hosts(element)
-        except Exception:
+        opening, host = _opening_and_host(element)
+        host_guid = getattr(host, "GlobalId", None)
+        # Only a host that bounds no room: one that does was _host_rooms' to judge.
+        if not host_guid or (
+            BOUNDARY_SOURCE_MODEL in self._adjacency.get_element_spaces(host_guid).values()
+        ):
             return ()
-        # Only hosts that bound no room: one that does was _host_rooms' to judge.
-        hosts = [
-            h for h in hosts
-            if getattr(h, "GlobalId", None)
-            and BOUNDARY_SOURCE_MODEL not in self._adjacency.get_element_spaces(h.GlobalId).values()
-        ]
         width = self._overall_width_mm(element)
-        if not hosts or not openings or width is None:
+        opening_box = self._box(opening)
+        if width is None or opening_box is None:
             return ()
         linings = self._lining_index()
-        boxed = [(o, box) for o in openings if (box := self._box(o)) is not None]
-        if not boxed:
-            return ()
 
-        host_guids = {h.GlobalId for h in hosts}
         candidates: set[str] = set()
         for lining, lining_box, space_guids in linings:
-            if lining.GlobalId in host_guids:
+            if lining.GlobalId == host_guid:
                 continue
             # Broad phase on boxes: mesh distances are the expensive part.
-            near = [o for o, box in boxed if boxes_touch(lining_box, box, _LINING_CONTACT_MM)]
-            if not any(
-                (d := extractor.calculate_shortest_distance(lining, o)) is not None
-                and d <= _LINING_CONTACT_MM
-                for o in near
-            ):
+            if not boxes_touch(lining_box, opening_box, _LINING_CONTACT_MM):
                 continue
-            if not any(
-                (d := extractor.calculate_shortest_distance(lining, h)) is not None
+            if all(
+                (d := extractor.calculate_shortest_distance(lining, other)) is not None
                 and d <= _LINING_CONTACT_MM
-                for h in hosts
+                for other in (opening, host)
             ):
-                continue
-            candidates.update(space_guids)
+                candidates.update(space_guids)
         if not candidates:
             return ()
 
         reach = width / 2.0 - _JAMB_MARGIN_MM
+        centre = extractor.get_centroid_or_none(opening)
+        if centre is None:
+            return ()
         faced: set[str] = set()
-        for opening, _box in boxed:
-            centre = extractor.get_centroid_or_none(opening)
-            if centre is None:
-                continue
-            for guid in candidates:
-                entity = self.rooms.entity(guid)
-                d = extractor.distance_from_point_mm(entity, centre) if entity else None
-                if d is not None and d <= reach:
-                    faced.add(guid)
+        for guid in candidates:
+            entity = self.rooms.entity(guid)
+            d = extractor.distance_from_point_mm(entity, centre) if entity else None
+            if d is not None and d <= reach:
+                faced.add(guid)
         return self._rooms_for(sorted(faced))
 
     def _overall_width_mm(self, element) -> float | None:
@@ -720,10 +708,9 @@ class ElementRoomLinker:
             prefetch = getattr(self._extractor, "prefetch_meshes", None)
             if prefetch is not None:
                 fillers = [e for cls in ("IfcDoor", "IfcWindow") for e in self._ifc_file.by_type(cls)]
-                openings = [o for e in fillers for o in resolve_openings(e)]
-                hosts = [h for e in fillers for h in resolve_hosts(e)]
+                filled = [x for e in fillers for x in _opening_and_host(e) if x is not None]
                 rooms = [e for g in self._adjacency._space_data if (e := self.rooms.entity(g))]
-                prefetch([el for el, _ in by_element.values()] + rooms + openings + hosts)
+                prefetch([el for el, _ in by_element.values()] + rooms + filled)
             self._linings = [
                 (el, box, guids)
                 for el, guids in by_element.values()

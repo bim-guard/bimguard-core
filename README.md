@@ -9,7 +9,7 @@ Framework-agnostic OpenBIM compliance engines, IFC readers, and building-code NL
   - `SpatialDaylightEngine` (`ARCH-SPATIAL-001`)
   - `ShaclComplianceEngine` (`CODE-SHACL`)
   - `GraphTopologyEngine` (`GRAPH-TOPOLOGY-001`)
-- **`bimguard_core.ifc_reader`**: IfcOpenShell `0.9+` spatial, egress, stair, room, penetration, BOT/RDF, and IFC quality-check modules.
+- **`bimguard_core.ifc_reader`**: IfcOpenShell `0.9+` spatial, egress, stair, room, BOT/RDF, and IFC quality-check modules.
 - **`bimguard_core.nlp_annotation`**: Deterministic building-code deontic, condition, dimension, cross-reference, IFC entity mapping, and DocLang XML annotation primitives.
 
 ## Installation
