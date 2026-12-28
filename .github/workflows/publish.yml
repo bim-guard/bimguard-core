@@ -51,4 +51,4 @@ jobs:
           path: dist/
 
       - name: Publish to PyPI (OIDC Trusted Publishing)
-        uses: pypa/publish-action@release/v1
+        uses: pypa/gh-action-pypi-publish@release/v1
