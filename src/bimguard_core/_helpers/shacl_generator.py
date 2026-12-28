@@ -39,7 +39,7 @@ import json
 from typing import Any
 
 from rdflib import BNode, Graph, Literal
-from rdflib.namespace import RDF, SH, XSD
+from rdflib.namespace import RDF, RDFS, SH, XSD
 
 from bimguard_core.ifc_reader.bot_graph import BIMGUARD
 from bimguard_core.ifc_reader.ontology_namespaces import AEC3PO
@@ -188,13 +188,16 @@ def _add_shape(shapes: Graph, rule: dict[str, Any]) -> None:
 
     shapes.add((node_shape, RDF.type, SH.NodeShape))
 
-    # Link the AEC3PO regulatory statement to the SHACL shape that
-    # operationalizes it -- only for rules that actually carry RASE
-    # metadata (see aec3po_exporter.export_aec3po()); a rule with no RASE
-    # fields has no corresponding aec3po:Statement to point at.
+    # Link the AEC3PO regulatory statement to an intermediate
+    # aec3po:SHACLCheckMethod node (matching isOperationalizedBy's range),
+    # which in turn references the SHACL NodeShape -- only for rules that
+    # carry RASE metadata (see aec3po_exporter.export_aec3po()).
     if rule.get("rase_requirement"):
         statement = BIMGUARD[f"statement/{rule_id}"]
-        shapes.add((statement, AEC3PO.isOperationalizedBy, node_shape))
+        check_method = BIMGUARD[f"method/{rule_id}"]
+        shapes.add((check_method, RDF.type, AEC3PO.SHACLCheckMethod))
+        shapes.add((check_method, RDFS.seeAlso, node_shape))
+        shapes.add((statement, AEC3PO.isOperationalizedBy, check_method))
 
     if not _apply_scope_target(shapes, node_shape, target_class, rule.get("applies_when")):
         shapes.add((node_shape, SH.targetClass, target_class))
